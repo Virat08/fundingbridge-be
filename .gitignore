@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Environment
+.env
+*.local
+
+# Logs & Storage
+logs/
+*.log
+storage/vault/*
+!storage/vault/.gitkeep
+storage/temp/*
+!storage/temp/.gitkeep
+storage/exports/*
+!storage/exports/.gitkeep
+
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/
+coverage/
