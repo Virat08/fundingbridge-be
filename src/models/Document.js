@@ -19,7 +19,14 @@ const DOCUMENT_CATEGORIES = [
 const documentVersionSchema = new mongoose.Schema(
   {
     versionNumber: { type: Number, required: true },
+    storageProvider: { type: String, enum: ['local', 'cloudinary'], default: 'local' },
     storageKey: { type: String, required: true },
+    cloudinaryPublicId: { type: String, default: '' },
+    cloudinaryResourceType: { type: String, default: '' },
+    cloudinaryDeliveryType: { type: String, default: '' },
+    cloudinaryVersion: { type: Number, default: null },
+    cloudinaryFormat: { type: String, default: '' },
+    cloudinaryUrl: { type: String, default: '' },
     originalFilename: { type: String, required: true },
     mimeType: { type: String, required: true },
     sizeBytes: { type: Number, required: true },

@@ -5,11 +5,25 @@ dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
 const NODE_ENV = process.env.NODE_ENV || 'development';
 
+const STORAGE_PROVIDER = (process.env.STORAGE_PROVIDER || 'auto').toLowerCase();
+const CLOUDINARY_URL = process.env.CLOUDINARY_URL || '';
+const CLOUDINARY_CLOUD_NAME = process.env.CLOUDINARY_CLOUD_NAME || '';
+const CLOUDINARY_API_KEY = process.env.CLOUDINARY_API_KEY || '';
+const CLOUDINARY_API_SECRET = process.env.CLOUDINARY_API_SECRET || '';
+const HAS_CLOUDINARY_CREDS = Boolean(
+  CLOUDINARY_URL || (CLOUDINARY_CLOUD_NAME && CLOUDINARY_API_KEY && CLOUDINARY_API_SECRET)
+);
+
 if (NODE_ENV === 'production') {
   const required = ['MONGODB_URI', 'JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET', 'DOCUMENT_ENCRYPTION_KEY'];
   const missing = required.filter((k) => !process.env[k]);
   if (missing.length > 0) {
     throw new Error(`Missing required production environment variables: ${missing.join(', ')}`);
+  }
+  if (STORAGE_PROVIDER === 'cloudinary' && !HAS_CLOUDINARY_CREDS) {
+    throw new Error(
+      'STORAGE_PROVIDER=cloudinary requires CLOUDINARY_URL or CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET'
+    );
   }
 }
 
@@ -37,4 +51,13 @@ module.exports = {
   MAX_FILE_SIZE_MB: parseInt(process.env.MAX_FILE_SIZE_MB || '15', 10),
   STORAGE_DIR: path.resolve(__dirname, '../..', process.env.STORAGE_DIR || './storage/vault'),
   TEMP_DIR: path.resolve(__dirname, '../../storage/temp'),
+  STORAGE_PROVIDER,
+  CLOUDINARY_URL,
+  CLOUDINARY_CLOUD_NAME,
+  CLOUDINARY_API_KEY,
+  CLOUDINARY_API_SECRET,
+  CLOUDINARY_FOLDER: process.env.CLOUDINARY_FOLDER || 'fundingbridge-crm/documents',
+  CLOUDINARY_DELIVERY_TYPE: process.env.CLOUDINARY_DELIVERY_TYPE || 'authenticated',
+  CLOUDINARY_ENCRYPT_AT_REST: process.env.CLOUDINARY_ENCRYPT_AT_REST === 'true',
+  HAS_CLOUDINARY_CREDS,
 };

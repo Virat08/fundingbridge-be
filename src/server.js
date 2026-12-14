@@ -5,6 +5,7 @@ const env = require('./config/env');
 const { connectDatabase } = require('./config/db');
 const { ensureCoreSeeds } = require('./services/seedService');
 const { setSocketIO } = require('./services/notificationService');
+const cloudinaryService = require('./services/cloudinaryService');
 const createApp = require('./app');
 
 async function start() {
@@ -42,7 +43,10 @@ async function start() {
   setSocketIO(io);
 
   server.listen(env.PORT, () => {
-    console.log(`FundingBridge Enterprise CRM API running on port ${env.PORT} (${env.NODE_ENV})`);
+    const storageMode = cloudinaryService.isCloudinaryEnabled()
+      ? `Cloudinary (${env.CLOUDINARY_DELIVERY_TYPE} / ${env.CLOUDINARY_FOLDER})`
+      : 'Local Encrypted Vault';
+    console.log(`FundingBridge Enterprise CRM API running on port ${env.PORT} (${env.NODE_ENV}) [Storage: ${storageMode}]`);
   });
 }
 

@@ -12,16 +12,97 @@ const env = require('../config/env');
 const { AppError } = require('../middleware/errorHandler');
 const { buildOwnershipScope, assertRecordAccess } = require('../middleware/rbac');
 const { nextSequenceId } = require('../utils/idGenerator');
-const { encryptFileToVault, decryptFileFromVault, sha256 } = require('../utils/cryptoUtils');
+const {
+  encryptBuffer,
+  decryptBuffer,
+  encryptFileToVault,
+  decryptFileFromVault,
+  sha256,
+} = require('../utils/cryptoUtils');
+const cloudinaryService = require('./cloudinaryService');
 const { createNotification } = require('./notificationService');
 const { ROLES } = require('../config/roles');
+
+async function persistFileVersion({ file, category, user }) {
+  const fileHash = sha256(file.buffer);
+  const useCloudinary = cloudinaryService.isCloudinaryEnabled();
+
+  if (useCloudinary) {
+    const encryptAtRest = process.env.CLOUDINARY_ENCRYPT_AT_REST === 'true' || env.CLOUDINARY_ENCRYPT_AT_REST;
+    const payloadBuffer = encryptAtRest ? encryptBuffer(file.buffer) : file.buffer;
+    const uploaded = await cloudinaryService.uploadBuffer({
+      buffer: payloadBuffer,
+      originalFilename: file.originalname,
+      mimeType: file.mimetype,
+      category,
+      isEncrypted: encryptAtRest,
+    });
+
+    return {
+      storageProvider: 'cloudinary',
+      storageKey: uploaded.publicId,
+      cloudinaryPublicId: uploaded.publicId,
+      cloudinaryResourceType: uploaded.resourceType,
+      cloudinaryDeliveryType: uploaded.deliveryType,
+      cloudinaryVersion: uploaded.version,
+      cloudinaryFormat: uploaded.format,
+      cloudinaryUrl: uploaded.secureUrl,
+      originalFilename: file.originalname,
+      mimeType: file.mimetype,
+      sizeBytes: file.size,
+      sha256: fileHash,
+      isEncrypted: encryptAtRest,
+      uploadedBy: user._id,
+      uploadedAt: new Date(),
+    };
+  }
+
+  await fs.promises.mkdir(env.STORAGE_DIR, { recursive: true });
+  const storageKey = `${uuidv4()}.enc`;
+  const destPath = path.join(env.STORAGE_DIR, storageKey);
+  await encryptFileToVault(file.buffer, destPath);
+
+  return {
+    storageProvider: 'local',
+    storageKey,
+    cloudinaryPublicId: '',
+    cloudinaryResourceType: '',
+    cloudinaryDeliveryType: '',
+    cloudinaryVersion: null,
+    cloudinaryFormat: '',
+    cloudinaryUrl: '',
+    originalFilename: file.originalname,
+    mimeType: file.mimetype,
+    sizeBytes: file.size,
+    sha256: fileHash,
+    isEncrypted: true,
+    uploadedBy: user._id,
+    uploadedAt: new Date(),
+  };
+}
+
+async function loadVersionBuffer(version) {
+  if (version.storageProvider === 'cloudinary' || version.cloudinaryPublicId) {
+    const rawBuffer = await cloudinaryService.downloadBuffer({
+      publicId: version.cloudinaryPublicId || version.storageKey,
+      resourceType: version.cloudinaryResourceType || 'raw',
+      deliveryType: version.cloudinaryDeliveryType || 'authenticated',
+      format: version.cloudinaryFormat || '',
+    });
+    return version.isEncrypted ? decryptBuffer(rawBuffer) : rawBuffer;
+  }
+
+  const filePath = path.join(env.STORAGE_DIR, version.storageKey);
+  if (!fs.existsSync(filePath)) {
+    throw new AppError('Encrypted document blob missing from vault', 404, 'FILE_MISSING');
+  }
+  return version.isEncrypted ? await decryptFileFromVault(filePath) : await fs.promises.readFile(filePath);
+}
 
 async function uploadDocument({ file, body, user, ipAddress = '' }) {
   if (!file || !file.buffer) {
     throw new AppError('Document file is required', 400, 'FILE_REQUIRED');
   }
-
-  await fs.promises.mkdir(env.STORAGE_DIR, { recursive: true });
 
   let ownerEmployee = user._id;
   let clientDoc = null;
@@ -50,29 +131,22 @@ async function uploadDocument({ file, body, user, ipAddress = '' }) {
     }
   }
 
-  const storageKey = `${uuidv4()}.enc`;
-  const destPath = path.join(env.STORAGE_DIR, storageKey);
-  await encryptFileToVault(file.buffer, destPath);
-  const fileHash = sha256(file.buffer);
-
   // If existing documentId passed, append new version
   if (body.documentId && mongoose.isValidObjectId(body.documentId)) {
     const existingDoc = await Document.findOne({ _id: body.documentId, isDeleted: false });
     if (!existingDoc) throw new AppError('Document not found', 404, 'NOT_FOUND');
     await assertRecordAccess(user, existingDoc.ownerEmployee);
 
+    const versionEntry = await persistFileVersion({
+      file,
+      category: existingDoc.category,
+      user,
+    });
     const nextVer = (existingDoc.currentVersion || 1) + 1;
     existingDoc.currentVersion = nextVer;
     existingDoc.versions.push({
       versionNumber: nextVer,
-      storageKey,
-      originalFilename: file.originalname,
-      mimeType: file.mimetype,
-      sizeBytes: file.size,
-      sha256: fileHash,
-      isEncrypted: true,
-      uploadedBy: user._id,
-      uploadedAt: new Date(),
+      ...versionEntry,
     });
     existingDoc.accessLogs.push({
       action: 'version_upload',
@@ -84,11 +158,18 @@ async function uploadDocument({ file, body, user, ipAddress = '' }) {
     return existingDoc;
   }
 
+  const category = body.category || 'Other Supporting Documents';
+  const versionEntry = await persistFileVersion({
+    file,
+    category,
+    user,
+  });
+
   const documentCode = await nextSequenceId('document', 'FB-DOC');
   const doc = await Document.create({
     documentCode,
     title: body.title || file.originalname,
-    category: body.category || 'Other Supporting Documents',
+    category,
     client: clientDoc ? clientDoc._id : null,
     lead: leadDoc ? leadDoc._id : null,
     application: appDoc ? appDoc._id : null,
@@ -97,14 +178,7 @@ async function uploadDocument({ file, body, user, ipAddress = '' }) {
     versions: [
       {
         versionNumber: 1,
-        storageKey,
-        originalFilename: file.originalname,
-        mimeType: file.mimetype,
-        sizeBytes: file.size,
-        sha256: fileHash,
-        isEncrypted: true,
-        uploadedBy: user._id,
-        uploadedAt: new Date(),
+        ...versionEntry,
       },
     ],
     notes: body.notes || '',
@@ -177,7 +251,7 @@ async function listDocuments(queryParams, user) {
   }
 
   const items = await Document.find(filter)
-    .select('-versions.storageKey') // Never leak internal vault keys
+    .select('-versions.storageKey -versions.cloudinaryPublicId -versions.cloudinaryUrl') // Never leak internal storage keys/URLs
     .populate('client', 'clientId clientName')
     .populate('application', 'applicationId applicationTitle')
     .populate('uploadedBy', 'fullName employeeId')
@@ -198,14 +272,7 @@ async function getDocumentContent(id, { versionNumber = null, mode = 'download',
   const version = doc.versions.find((v) => v.versionNumber === targetVersionNum) || doc.versions[doc.versions.length - 1];
   if (!version) throw new AppError('Document file version missing', 404, 'VERSION_NOT_FOUND');
 
-  const filePath = path.join(env.STORAGE_DIR, version.storageKey);
-  if (!fs.existsSync(filePath)) {
-    throw new AppError('Encrypted document blob missing from vault', 404, 'FILE_MISSING');
-  }
-
-  const buffer = version.isEncrypted
-    ? await decryptFileFromVault(filePath)
-    : await fs.promises.readFile(filePath);
+  const buffer = await loadVersionBuffer(version);
 
   doc.accessLogs.push({
     action: mode === 'preview' ? 'preview' : 'download',
