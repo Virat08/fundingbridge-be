@@ -24,8 +24,12 @@ function createApp() {
     cors({
       origin: (origin, cb) => {
         if (!origin) return cb(null, true);
-        const allowed = env.CLIENT_URL.split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean);
-        if (allowed.includes(origin) || env.NODE_ENV !== 'production') {
+        const normalized = origin.replace(/\/+$/, '');
+        const allowed = new Set([
+          'https://crm.fundingbridge.co.in',
+          ...env.CLIENT_URL.split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean),
+        ]);
+        if (allowed.has(normalized) || env.NODE_ENV !== 'production') {
           return cb(null, true);
         }
         return cb(new Error('CORS policy rejected origin'));

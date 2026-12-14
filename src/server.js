@@ -15,9 +15,16 @@ async function start() {
   const app = createApp();
   const server = http.createServer(app);
 
+  const allowedOrigins = Array.from(
+    new Set([
+      'https://crm.fundingbridge.co.in',
+      ...env.CLIENT_URL.split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean),
+    ])
+  );
+
   const io = new Server(server, {
     cors: {
-      origin: env.CLIENT_URL.split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean),
+      origin: allowedOrigins,
       credentials: true,
     },
   });
