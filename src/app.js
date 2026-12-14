@@ -24,7 +24,7 @@ function createApp() {
     cors({
       origin: (origin, cb) => {
         if (!origin) return cb(null, true);
-        const allowed = env.CLIENT_URL.split(',').map((s) => s.trim());
+        const allowed = env.CLIENT_URL.split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean);
         if (allowed.includes(origin) || env.NODE_ENV !== 'production') {
           return cb(null, true);
         }

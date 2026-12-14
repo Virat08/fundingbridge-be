@@ -17,7 +17,7 @@ async function start() {
 
   const io = new Server(server, {
     cors: {
-      origin: env.CLIENT_URL.split(',').map((s) => s.trim()),
+      origin: env.CLIENT_URL.split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean),
       credentials: true,
     },
   });
