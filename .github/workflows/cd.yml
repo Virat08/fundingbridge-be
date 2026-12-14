@@ -56,7 +56,7 @@ jobs:
             export NVM_DIR="/root/.nvm"
             [ -s "$NVM_DIR/nvm.sh" ] && source "$NVM_DIR/nvm.sh"
 
-            APP_DIR="/var/www/fundingbridge-be"
+            APP_DIR="/var/www/JD/fundingbridge-be"
             if [ ! -d "$APP_DIR/.git" ]; then
               mkdir -p "$(dirname "$APP_DIR")"
               git clone https://github.com/${{ github.repository }}.git "$APP_DIR"
