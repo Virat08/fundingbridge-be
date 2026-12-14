@@ -10,6 +10,7 @@ const fs = require('fs');
 const zlib = require('zlib');
 
 process.env.NODE_ENV = 'test';
+process.env.STORAGE_PROVIDER = 'local';
 process.env.JWT_ACCESS_SECRET = 'test_access_secret_key_for_acceptance_suite_12345';
 process.env.JWT_REFRESH_SECRET = 'test_refresh_secret_key_for_acceptance_suite_12345';
 process.env.DOCUMENT_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
