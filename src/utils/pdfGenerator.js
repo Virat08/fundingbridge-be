@@ -56,7 +56,7 @@ function generateInvoicePdfBuffer(invoice, client, companyProfile = {}, invoiceT
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({
       size: 'A4',
-      margin: 40,
+      margins: { top: 32, left: 36, right: 36, bottom: 12 },
       compress: process.env.NODE_ENV !== 'test',
     });
     const chunks = [];
@@ -65,208 +65,339 @@ function generateInvoicePdfBuffer(invoice, client, companyProfile = {}, invoiceT
     doc.on('error', reject);
 
     const pageWidth = doc.page.width; // 595.28
-    const left = 40;
-    const right = pageWidth - 40;
-    const contentWidth = right - left;
+    const pageHeight = doc.page.height; // 841.89
+    const left = 36;
+    const right = pageWidth - 36;
+    const contentWidth = right - left; // 523.28
 
-    // 1. Top Header: Company Name & Address (Left) + Official Logo (Right)
-    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(14).text(
-      (companyProfile.companyName || 'FUNDINGBRIDGE BUSINESS SOLUTIONS PRIVATE LIMITED').toUpperCase(),
-      left,
-      36,
-      { width: 340 }
-    );
+    // 1. Top Header: Company Name & Address (Left, max width 295) + Official Logo (Right, x=352)
+    const compName = (companyProfile.companyName || 'FUNDINGBRIDGE BUSINESS SOLUTIONS PRIVATE LIMITED').toUpperCase();
+    const headerLeftW = 295;
+    doc.font('Helvetica-Bold').fontSize(12);
+    const compNameH = doc.heightOfString(compName, { width: headerLeftW, lineGap: 1.5 });
+    doc.fillColor(NAVY).text(compName, left, 30, { width: headerLeftW, lineGap: 1.5 });
+
     const addrLine =
       companyProfile.address ||
       'Khasra No. 474, Major Asharam Tyagi Marg, Saddiq Nagar, Ghaziabad, Uttar Pradesh - 201001';
-    doc.fillColor(MUTED).font('Helvetica').fontSize(8.5).text(
-      `${addrLine}\nPhone: ${companyProfile.phone || '+91 85100 53500'}  |  Email: ${companyProfile.email || 'info@fundingbridge.co.in'}`,
-      left,
-      56,
-      { width: 340 }
-    );
+    const contactLine = `Phone: ${companyProfile.phone || '+91 85100 53500'}  |  Email: ${companyProfile.email || 'info@fundingbridge.co.in'}`;
+    const addrFullText = `${addrLine}\n${contactLine}`;
+    doc.font('Helvetica').fontSize(7.8);
+    const addrH = doc.heightOfString(addrFullText, { width: headerLeftW, lineGap: 1.5 });
+    const addrY = 30 + compNameH + 4;
+    doc.fillColor(MUTED).text(addrFullText, left, addrY, { width: headerLeftW, lineGap: 1.5 });
 
-    drawFundingBridgeLogo(doc, right - 210, 34);
+    drawFundingBridgeLogo(doc, right - 205, 30);
 
-    // Divider line
-    let y = 96;
+    // Dynamic Divider line cleanly below both header columns
+    let y = Math.max(addrY + addrH + 8, 86);
     doc.moveTo(left, y).lineTo(right, y).lineWidth(1.5).strokeColor(NAVY).stroke();
     doc.moveTo(left, y + 2.5).lineTo(right, y + 2.5).lineWidth(0.8).strokeColor(GOLD).stroke();
 
     // 2. Centered Invoice Title & Number
-    y += 14;
+    y += 9;
     const docTitle = (invoice.invoiceType || 'Proforma Invoice').toUpperCase();
-    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(15).text(docTitle, left, y, {
+    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(14).text(docTitle, left, y, {
       width: contentWidth,
       align: 'center',
     });
-    y += 20;
-    doc.fillColor(GOLD).font('Helvetica-Bold').fontSize(10).text(`#${invoice.invoiceNumber}`, left, y, {
+    y += 17;
+    doc.fillColor(GOLD).font('Helvetica-Bold').fontSize(9.5).text(`#${invoice.invoiceNumber}`, left, y, {
       width: contentWidth,
       align: 'center',
     });
 
-    // 3. Issue Date & Due Date Band
-    y += 20;
-    doc.rect(left, y, contentWidth, 38).strokeColor(BORDER).lineWidth(0.8).stroke();
-    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(8.5);
-    doc.text('ISSUE DATE', right - 185, y + 8, { width: 80 });
-    doc.text('DUE DATE', right - 185, y + 22, { width: 80 });
-    doc.fillColor(DARK_TEXT).font('Helvetica').fontSize(8.5);
-    doc.text(toISTDateKey(invoice.issueDate), right - 95, y + 8, { width: 85, align: 'right' });
-    doc.text(toISTDateKey(invoice.dueDate), right - 95, y + 22, { width: 85, align: 'right' });
-    doc.fillColor(MUTED).font('Helvetica-Bold').fontSize(8).text(
+    // 3. Status & Dates Band
+    y += 15;
+    doc.rect(left, y, contentWidth, 32).fillAndStroke(LIGHT_BG, BORDER);
+    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(8.2).text(
       `STATUS: ${(invoice.status || 'Issued').toUpperCase()}`,
       left + 12,
-      y + 15
+      y + 11,
+      { width: 240 }
     );
+    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(8);
+    doc.text('ISSUE DATE:', right - 175, y + 6, { width: 75 });
+    doc.text('DUE DATE:', right - 175, y + 18, { width: 75 });
+    doc.fillColor(DARK_TEXT).font('Helvetica').fontSize(8);
+    doc.text(toISTDateKey(invoice.issueDate), right - 95, y + 6, { width: 83, align: 'right' });
+    doc.text(toISTDateKey(invoice.dueDate), right - 95, y + 18, { width: 83, align: 'right' });
 
-    // 4. BILLING TO Block
-    y += 52;
-    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(9.5).text('BILLING TO', left, y);
-    y += 14;
+    // 4. Two-Column Section: BILLING TO & IDENTIFICATION (Left) + EMPLOYEE OWNERSHIP & SCHEMES (Right)
+    y += 40;
+    const colGap = 12;
+    const leftColW = 285;
+    const rightColX = left + leftColW + colGap;
+    const rightColW = contentWidth - leftColW - colGap;
+
     const billingName = invoice.clientName || client?.clientName || '';
     const contactPerson = invoice.clientContactPerson || client?.contactPerson || '';
     const addrObj = client?.address || {};
-    const billingLines = [
+    const billingAddrStr =
+      invoice.clientBillingAddress ||
+      [addrObj.line1, addrObj.line2, addrObj.city].filter(Boolean).join(', ');
+    const stateStr = invoice.clientState || addrObj.state || '';
+    const pinStr = invoice.clientPincode || addrObj.pincode || '';
+    const statePinLine = [stateStr ? `State: ${stateStr}` : '', pinStr ? `PIN: ${pinStr}` : '']
+      .filter(Boolean)
+      .join('  |  ');
+
+    const aadhaarVal = invoice.clientAadhaar || client?.aadhaarNumber || client?.businessDetails?.aadhaar || '';
+    const panVal = invoice.clientPan || client?.businessDetails?.pan || '';
+    const gstinVal = invoice.clientGstin || client?.gstin || '';
+
+    const leftBodyLines = [
       billingName,
       contactPerson && contactPerson !== billingName ? `Attn: ${contactPerson}` : '',
-      invoice.clientBillingAddress || [addrObj.line1, addrObj.line2, addrObj.city].filter(Boolean).join(', '),
-      invoice.clientState || addrObj.state ? `State: ${invoice.clientState || addrObj.state}` : '',
-      invoice.clientPincode || addrObj.pincode ? `PIN Code: ${invoice.clientPincode || addrObj.pincode}` : '',
-      invoice.clientGstin || client?.gstin ? `GSTIN: ${invoice.clientGstin || client?.gstin}` : '',
+      billingAddrStr,
+      statePinLine,
       client?.mobile ? `Mobile: ${client.mobile}` : '',
+      client?.email ? `Email: ${client.email}` : '',
     ].filter(Boolean);
 
-    doc.fillColor(DARK_TEXT).font('Helvetica').fontSize(8.5).text(billingLines.join('\n'), left, y, {
-      width: 280,
-      lineGap: 2,
+    const idLines = [
+      `Aadhaar No.: ${aadhaarVal || 'Not Provided'}`,
+      `PAN Card: ${panVal || 'Not Provided'}`,
+      `GSTIN: ${gstinVal || 'Not Provided'}`,
+    ];
+
+    const ownerDisplay =
+      invoice.clientOwnerName ||
+      (invoice.assignedTo?.fullName
+        ? `${invoice.assignedTo.fullName}${invoice.assignedTo.employeeId ? ` (${invoice.assignedTo.employeeId})` : ''}`
+        : client?.assignedTo?.fullName || '—');
+    const closedByDisplay =
+      invoice.closedByName ||
+      (invoice.closedBy?.fullName
+        ? `${invoice.closedBy.fullName}${invoice.closedBy.employeeId ? ` (${invoice.closedBy.employeeId})` : ''}`
+        : ownerDisplay);
+    const schemesDisplay =
+      (Array.isArray(invoice.schemes) && invoice.schemes.length > 0
+        ? invoice.schemes.join(', ')
+        : invoice.schemeName) || '—';
+
+    const ownershipLines = [
+      `Client Owner: ${ownerDisplay}`,
+      `Closed By: ${closedByDisplay}`,
+      `Schemes: ${schemesDisplay}`,
+      `GST Type: ${invoice.gstType === 'IGST' ? 'Inter-State (IGST)' : invoice.gstType === 'NONE' ? 'Exempt / No GST' : 'Intra-State (CGST + SGST)'}`,
+    ];
+
+    doc.font('Helvetica').fontSize(8);
+    const leftTextH = doc.heightOfString(leftBodyLines.join('\n'), { width: leftColW - 20, lineGap: 1.8 });
+    doc.font('Helvetica').fontSize(7.8);
+    const idTextH = doc.heightOfString(idLines.join('\n'), { width: leftColW - 20, lineGap: 1.8 });
+    const rightTextH = doc.heightOfString(ownershipLines.join('\n'), { width: rightColW - 20, lineGap: 2.2 });
+
+    const twoColBoxH = Math.max(22 + leftTextH + 16 + idTextH + 12, 22 + rightTextH + 14, 96);
+
+    // Draw Left Box
+    doc.rect(left, y, leftColW, twoColBoxH).strokeColor(BORDER).lineWidth(0.75).stroke();
+    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(8.5).text('BILLING TO & IDENTIFICATION', left + 10, y + 8);
+    doc.fillColor(DARK_TEXT).font('Helvetica').fontSize(8).text(leftBodyLines.join('\n'), left + 10, y + 21, {
+      width: leftColW - 20,
+      lineGap: 1.8,
     });
-    y = Math.max(y + billingLines.length * 12 + 12, y + 58);
+    const idTopY = y + 21 + leftTextH + 6;
+    doc.fillColor(NAVY_MID).font('Helvetica-Bold').fontSize(7.5).text('CLIENT IDENTIFICATION', left + 10, idTopY);
+    doc.fillColor(DARK_TEXT).font('Helvetica').fontSize(7.8).text(idLines.join('\n'), left + 10, idTopY + 10, {
+      width: leftColW - 20,
+      lineGap: 1.8,
+    });
 
-    // 5. Item Table Header (DESCRIPTION | QTY | RATE | GST | AMOUNT | PART PAYMENT TYPE :-)
-    doc.rect(left, y, contentWidth, 24).fill(NAVY);
-    doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(8);
-    const cols = {
-      desc: { x: left + 8, w: 120 },
-      qty: { x: left + 132, w: 30 },
-      rate: { x: left + 166, w: 58 },
-      gst: { x: left + 228, w: 52 },
-      amt: { x: left + 284, w: 66 },
-      part: { x: left + 356, w: 152 },
+    // Draw Right Box
+    doc.rect(rightColX, y, rightColW, twoColBoxH).strokeColor(BORDER).lineWidth(0.75).stroke();
+    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(8.5).text('EMPLOYEE OWNERSHIP & DETAILS', rightColX + 10, y + 8);
+    doc.fillColor(DARK_TEXT).font('Helvetica').fontSize(7.8).text(ownershipLines.join('\n'), rightColX + 10, y + 22, {
+      width: rightColW - 20,
+      lineGap: 2.2,
+    });
+
+    y += twoColBoxH + 12;
+
+    // 5. Item Table Header (DESCRIPTION | QTY | RATE | GST | AMOUNT | PAYMENT TERMS)
+    const drawTableHeader = (topY) => {
+      doc.rect(left, topY, contentWidth, 22).fill(NAVY);
+      doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(7.5);
+      const cols = {
+        desc: { x: left + 8, w: 132 },
+        qty: { x: left + 143, w: 26 },
+        rate: { x: left + 172, w: 54 },
+        gst: { x: left + 229, w: 58 },
+        amt: { x: left + 288, w: 64 },
+        part: { x: left + 368, w: contentWidth - 374 },
+      };
+      doc.text('DESCRIPTION', cols.desc.x, topY + 7, { width: cols.desc.w });
+      doc.text('QTY', cols.qty.x, topY + 7, { width: cols.qty.w, align: 'right' });
+      doc.text('RATE', cols.rate.x, topY + 7, { width: cols.rate.w, align: 'right' });
+      doc.text('GST', cols.gst.x, topY + 7, { width: cols.gst.w, align: 'right' });
+      doc.text('AMOUNT', cols.amt.x, topY + 7, { width: cols.amt.w, align: 'right' });
+      doc.text('PAYMENT TERMS', cols.part.x, topY + 7, { width: cols.part.w });
+      return cols;
     };
-    doc.text('DESCRIPTION', cols.desc.x, y + 8, { width: cols.desc.w });
-    doc.text('QTY', cols.qty.x, y + 8, { width: cols.qty.w, align: 'right' });
-    doc.text('RATE', cols.rate.x, y + 8, { width: cols.rate.w, align: 'right' });
-    doc.text('GST', cols.gst.x, y + 8, { width: cols.gst.w, align: 'right' });
-    doc.text('AMOUNT', cols.amt.x, y + 8, { width: cols.amt.w, align: 'right' });
-    doc.text('PART PAYMENT TYPE :-', cols.part.x, y + 8, { width: cols.part.w });
 
-    y += 24;
+    let cols = drawTableHeader(y);
+    y += 22;
 
-    // Build part payment summary text matching reference invoice
-    let partPaymentText = invoice.partPaymentTypeText || '';
-    if (!partPaymentText && Array.isArray(invoice.paymentTerms) && invoice.paymentTerms.length > 0) {
+    // Build structured part payment summary text
+    let partPaymentText = '';
+    if (Array.isArray(invoice.paymentTerms) && invoice.paymentTerms.length > 0) {
       const termLines = invoice.paymentTerms.map((t, idx) => {
         const due = t.dueDate ? ` (Due: ${toISTDateKey(t.dueDate)})` : '';
-        return `${t.termLabel || `Term ${idx + 1}`}: ${formatINR(t.amount)}${due}`;
+        const st = t.status ? ` [${t.status}]` : '';
+        return `${t.termLabel || `Term ${idx + 1}`}: ${formatINR(t.amount)}${st}${due}`;
       });
-      partPaymentText = `${invoice.paymentTerms.length} terms payment — ${termLines.join('. ')}`;
+      partPaymentText =
+        invoice.paymentTerms.length > 1
+          ? `${invoice.paymentTerms.length} Terms Payment:\n${termLines.join('\n')}`
+          : termLines.join('\n');
+    } else if (invoice.partPaymentTypeText) {
+      partPaymentText = invoice.partPaymentTypeText;
+    } else {
+      partPaymentText = 'Full Payment';
     }
-    if (!partPaymentText) partPaymentText = 'Full Payment';
 
-    doc.font('Helvetica').fontSize(8.5).fillColor(DARK_TEXT);
+    doc.font('Helvetica').fontSize(8).fillColor(DARK_TEXT);
     const items = invoice.items || [];
     items.forEach((item, idx) => {
       const partTextForRow = idx === 0 ? partPaymentText : '';
-      const rowHeight = Math.max(
-        34,
-        doc.heightOfString(item.description || '', { width: cols.desc.w }) + 14,
-        partTextForRow ? doc.heightOfString(partTextForRow, { width: cols.part.w }) + 14 : 34
-      );
+      const descH = doc.heightOfString(item.description || '', { width: cols.desc.w, lineGap: 1.5 });
+      const partH = partTextForRow ? doc.heightOfString(partTextForRow, { width: cols.part.w, lineGap: 1.5 }) : 0;
+      const rowHeight = Math.max(30, descH + 14, partH + 14);
+
+      if (y + rowHeight > pageHeight - 52) {
+        doc.addPage();
+        y = 32;
+        cols = drawTableHeader(y);
+        y += 22;
+      }
+
       doc.rect(left, y, contentWidth, rowHeight).strokeColor(BORDER).lineWidth(0.6).stroke();
-      doc.text(item.description || '', cols.desc.x, y + 8, { width: cols.desc.w });
-      doc.text(String(item.quantity || 1), cols.qty.x, y + 8, { width: cols.qty.w, align: 'right' });
-      doc.text(Number(item.unitPrice || 0).toLocaleString('en-IN'), cols.rate.x, y + 8, {
+      doc.font('Helvetica').fontSize(8).fillColor(DARK_TEXT);
+      doc.text(item.description || '', cols.desc.x, y + 7, { width: cols.desc.w, lineGap: 1.5 });
+      doc.text(String(item.quantity || 1), cols.qty.x, y + 7, { width: cols.qty.w, align: 'right' });
+      doc.text(Number(item.unitPrice || 0).toLocaleString('en-IN'), cols.rate.x, y + 7, {
         width: cols.rate.w,
         align: 'right',
       });
       doc.text(
         `${Number(item.gstAmount || 0).toLocaleString('en-IN')} (${item.gstPercent ?? 18}%)`,
         cols.gst.x,
-        y + 8,
+        y + 7,
         { width: cols.gst.w, align: 'right' }
       );
-      doc.font('Helvetica-Bold').text(formatINR(item.lineTotal), cols.amt.x, y + 8, {
+      doc.font('Helvetica-Bold').text(formatINR(item.lineTotal), cols.amt.x, y + 7, {
         width: cols.amt.w,
         align: 'right',
       });
-      doc.font('Helvetica').text(partTextForRow, cols.part.x, y + 8, { width: cols.part.w });
+      doc.font('Helvetica').fontSize(7.6).text(partTextForRow, cols.part.x, y + 7, {
+        width: cols.part.w,
+        lineGap: 1.5,
+      });
       y += rowHeight;
     });
 
-    // 6. Subtotal & Balance Box (Right-aligned like reference PDF)
+    // 6. Middle Side-by-Side: PAYMENT DETAILS (Left) + TOTALS & BALANCE BOX (Right)
     y += 12;
-    const subBoxW = 225;
-    const subBoxX = right - subBoxW;
-    const showPaid = Number(invoice.paidAmount || 0) > 0;
-    const subBoxH = showPaid ? 56 : 28;
-    doc.rect(subBoxX, y, subBoxW, subBoxH).fillAndStroke(LIGHT_BG, BORDER);
-    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(9.5);
-    doc.text('Subtotal', subBoxX + 12, y + 8);
-    doc.text(formatINR(invoice.totalAmount), subBoxX + 100, y + 8, { width: subBoxW - 112, align: 'right' });
-    if (showPaid) {
-      doc.font('Helvetica').fontSize(8.5).fillColor('#15803D');
-      doc.text('Paid Amount', subBoxX + 12, y + 24);
-      doc.text(formatINR(invoice.paidAmount), subBoxX + 100, y + 24, { width: subBoxW - 112, align: 'right' });
-      doc.font('Helvetica-Bold').fillColor('#B91C1C');
-      doc.text('Balance Due', subBoxX + 12, y + 38);
-      doc.text(formatINR(invoice.remainingAmount), subBoxX + 100, y + 38, { width: subBoxW - 112, align: 'right' });
-    }
-
-    // 7. TERMS & CONDITIONS Box
-    y += subBoxH + 16;
-    const defaultTerms =
-      invoice.termsAndConditions ||
-      invoiceTemplate.termsAndConditions ||
-      '1. This Proforma Invoice is issued for payment confirmation purposes only and is not a tax invoice.\n2. The charges mentioned are applicable only to the services specified in this invoice.\n3. The client shall provide the required information and documents for timely execution of the services.\n4. Government fees, statutory charges, and third-party expenses, if any, are payable separately unless specifically mentioned.';
-
-    const termsHeight = Math.max(76, doc.heightOfString(defaultTerms, { width: contentWidth - 24, lineGap: 3 }) + 34);
-    doc.rect(left, y, contentWidth, termsHeight).strokeColor(BORDER).lineWidth(0.8).stroke();
-    doc.fillColor(NAVY_MID).font('Helvetica-Bold').fontSize(9).text('TERMS & CONDITIONS', left + 12, y + 10);
-    doc.fillColor(DARK_TEXT).font('Helvetica').fontSize(8).text(defaultTerms, left + 12, y + 25, {
-      width: contentWidth - 24,
-      lineGap: 3,
-    });
-
-    // 8. PAYMENT DETAILS Box (EXACT FundingBridge Bank Details)
-    y += termsHeight + 14;
     const bank = companyProfile.bankDetails || {};
     const bankLines = [
       `Account Name: ${bank.accountName || 'FUNDINGBRIDGE BUSINESS SOLUTIONS PRIVATE LIMITED'}`,
       `Bank Name: ${bank.bankName || 'IDFC FIRST'}`,
       `Account Number: ${bank.accountNumber || '88881110051'}`,
-      `IFSC Code: ${bank.ifsc || 'IDFB0021424'}`,
-      `SWIFT Code: ${bank.swiftCode || 'IDFBINBBMUM'}`,
+      `IFSC Code: ${bank.ifsc || 'IDFB0021424'}  |  SWIFT Code: ${bank.swiftCode || 'IDFBINBBMUM'}`,
       `Branch: ${bank.branch || 'GHAZIABAD - INDIRAPURAM 2 BRANCH'}`,
       `UPI ID / QR Code: ${bank.upiId ? bank.upiId : '(if available)'}`,
     ];
-    const bankBoxH = bankLines.length * 13 + 32;
-    doc.rect(left, y, 310, bankBoxH).strokeColor(BORDER).lineWidth(0.8).stroke();
-    doc.fillColor(NAVY_MID).font('Helvetica-Bold').fontSize(9).text('PAYMENT DETAILS', left + 12, y + 10);
-    doc.fillColor(DARK_TEXT).font('Helvetica').fontSize(8.2).text(bankLines.join('\n'), left + 12, y + 25, {
-      width: 286,
-      lineGap: 2.5,
+    doc.font('Helvetica').fontSize(7.8);
+    const bankTextH = doc.heightOfString(bankLines.join('\n'), { width: leftColW - 20, lineGap: 2 });
+    const bankBoxH = Math.max(bankTextH + 28, 96);
+
+    const showPaid = Number(invoice.paidAmount || 0) > 0;
+    const sumBoxH = Math.max(bankBoxH, showPaid ? 98 : 66);
+
+    if (y + Math.max(bankBoxH, sumBoxH) > pageHeight - 50) {
+      doc.addPage();
+      y = 32;
+    }
+
+    // Left: Payment Details Box
+    doc.rect(left, y, leftColW, sumBoxH).strokeColor(BORDER).lineWidth(0.75).stroke();
+    doc.fillColor(NAVY_MID).font('Helvetica-Bold').fontSize(8.5).text('PAYMENT DETAILS', left + 10, y + 8);
+    doc.fillColor(DARK_TEXT).font('Helvetica').fontSize(7.8).text(bankLines.join('\n'), left + 10, y + 22, {
+      width: leftColW - 20,
+      lineGap: 2,
     });
 
-    // 9. Footer Declaration
-    const footerY = doc.page.height - 48;
-    doc.moveTo(left, footerY - 8).lineTo(right, footerY - 8).strokeColor(BORDER).lineWidth(0.5).stroke();
-    doc.fillColor(MUTED).font('Helvetica').fontSize(8).text(
+    // Right: Summary Box
+    doc.rect(rightColX, y, rightColW, sumBoxH).fillAndStroke(LIGHT_BG, BORDER);
+    let sy = y + 10;
+    const labelW = 115;
+    const valX = rightColX + 122;
+    const valW = rightColW - 132;
+
+    doc.font('Helvetica').fontSize(8).fillColor(MUTED);
+    doc.text('Taxable Amount', rightColX + 10, sy, { width: labelW });
+    doc.text(formatINR(invoice.subtotal), valX, sy, { width: valW, align: 'right' });
+    sy += 14;
+
+    if (invoice.gstType === 'IGST') {
+      doc.text('IGST', rightColX + 10, sy, { width: labelW });
+      doc.text(formatINR(invoice.igstAmount ?? invoice.totalGstAmount), valX, sy, { width: valW, align: 'right' });
+      sy += 14;
+    } else if (invoice.gstType !== 'NONE') {
+      doc.text('Total GST (CGST+SGST)', rightColX + 10, sy, { width: labelW });
+      doc.text(formatINR(invoice.totalGstAmount), valX, sy, { width: valW, align: 'right' });
+      sy += 14;
+    }
+
+    doc.moveTo(rightColX + 10, sy).lineTo(rightColX + rightColW - 10, sy).strokeColor(BORDER).lineWidth(0.6).stroke();
+    sy += 6;
+    doc.fillColor(NAVY).font('Helvetica-Bold').fontSize(9.5);
+    doc.text('Grand Total', rightColX + 10, sy, { width: labelW });
+    doc.text(formatINR(invoice.totalAmount), valX, sy, { width: valW, align: 'right' });
+
+    if (showPaid) {
+      sy += 16;
+      doc.font('Helvetica').fontSize(8.2).fillColor('#15803D');
+      doc.text('Paid Amount (Received)', rightColX + 10, sy, { width: labelW });
+      doc.text(formatINR(invoice.paidAmount), valX, sy, { width: valW, align: 'right' });
+      sy += 14;
+      doc.font('Helvetica-Bold').fontSize(8.8).fillColor('#B91C1C');
+      doc.text('Balance Due', rightColX + 10, sy, { width: labelW });
+      doc.text(formatINR(invoice.remainingAmount), valX, sy, { width: valW, align: 'right' });
+    }
+
+    // 7. TERMS & CONDITIONS Box
+    y += sumBoxH + 10;
+    const defaultTerms =
+      invoice.termsAndConditions ||
+      invoiceTemplate.termsAndConditions ||
+      '1. This Proforma Invoice is issued for payment confirmation purposes only and is not a tax invoice.\n2. The charges mentioned are applicable only to the services specified in this invoice.\n3. The client shall provide the required information and documents for timely execution of the services.\n4. Government fees, statutory charges, and third-party expenses, if any, are payable separately unless specifically mentioned.';
+
+    doc.font('Helvetica').fontSize(7.6);
+    const termsTextH = doc.heightOfString(defaultTerms, { width: contentWidth - 20, lineGap: 2 });
+    const termsHeight = Math.max(54, termsTextH + 26);
+
+    if (y + termsHeight > pageHeight - 44) {
+      doc.addPage();
+      y = 32;
+    }
+
+    doc.rect(left, y, contentWidth, termsHeight).strokeColor(BORDER).lineWidth(0.75).stroke();
+    doc.fillColor(NAVY_MID).font('Helvetica-Bold').fontSize(8.5).text('TERMS & CONDITIONS', left + 10, y + 8);
+    doc.fillColor(DARK_TEXT).font('Helvetica').fontSize(7.6).text(defaultTerms, left + 10, y + 20, {
+      width: contentWidth - 20,
+      lineGap: 2,
+    });
+
+    // 8. Footer Declaration (lineBreak: false prevents orphan Page 2 creation)
+    const footerY = pageHeight - 30;
+    doc.moveTo(left, footerY - 6).lineTo(right, footerY - 6).strokeColor(BORDER).lineWidth(0.5).stroke();
+    doc.fillColor(MUTED).font('Helvetica').fontSize(7.8).text(
       invoiceTemplate.footerNote || 'This is a computer generated invoice.',
       left,
       footerY,
-      { width: contentWidth, align: 'center' }
+      { width: contentWidth, align: 'center', lineBreak: false }
     );
 
     doc.end();

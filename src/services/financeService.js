@@ -4,6 +4,7 @@ const Payment = require('../models/Payment');
 const Client = require('../models/Client');
 const Service = require('../models/Service');
 const Setting = require('../models/Setting');
+const User = require('../models/User');
 const { AppError } = require('../middleware/errorHandler');
 const { buildOwnershipScope, assertRecordAccess } = require('../middleware/rbac');
 const { withOptionalTransaction } = require('../config/db');
@@ -18,6 +19,68 @@ const { ROLES } = require('../config/roles');
 
 function round2(n) {
   return Math.round(Number(n || 0) * 100) / 100;
+}
+
+function formatPartTermsText(terms = [], totalAmount = 0) {
+  if (!Array.isArray(terms) || terms.length === 0) return 'Full Payment';
+  if (terms.length === 1) {
+    const t = terms[0];
+    if (Number(t.amount || 0) >= Number(totalAmount || 0) && t.status !== 'Paid') return 'Full Payment';
+    return `1 Term: ${t.termLabel || 'Term 1'} Rs ${Number(t.amount || 0).toLocaleString('en-IN')}${t.status ? ` (${t.status})` : ''}`;
+  }
+  const parts = terms.map(
+    (t, idx) =>
+      `${t.termLabel || `Term ${idx + 1}`}: Rs ${Number(t.amount || 0).toLocaleString('en-IN')}${t.status ? ` (${t.status})` : ''}`
+  );
+  return `${terms.length} Terms Payment — ${parts.join(' | ')}`;
+}
+
+function syncTermsWithPaidAmount(existingTerms = [], totalAmount = 0, paidAmount = 0, defaultDueDate = null) {
+  const total = round2(totalAmount);
+  const paid = round2(paidAmount);
+  const remaining = Math.max(0, round2(total - paid));
+
+  if (paid <= 0) {
+    return Array.isArray(existingTerms) ? existingTerms : [];
+  }
+
+  if (remaining <= 0) {
+    if (!existingTerms || existingTerms.length <= 1) {
+      return [{ termLabel: 'Term 1', amount: total, dueDate: defaultDueDate, status: 'Paid' }];
+    }
+    return existingTerms.map((t) => ({ ...t, status: 'Paid' }));
+  }
+
+  // Initial / partial payment received (0 < paid < total):
+  // Ensure Term 1 reflects received payment and Term 2 automatically shows outstanding balance (unless >2 planned terms)
+  if (!existingTerms || existingTerms.length <= 2) {
+    return [
+      {
+        termLabel: existingTerms?.[0]?.termLabel || 'Term 1',
+        amount: paid,
+        dueDate: existingTerms?.[0]?.dueDate || null,
+        status: 'Paid',
+      },
+      {
+        termLabel: existingTerms?.[1]?.termLabel || 'Term 2',
+        amount: remaining,
+        dueDate: existingTerms?.[1]?.dueDate || defaultDueDate || null,
+        status: 'Pending',
+      },
+    ];
+  }
+
+  // Preserve 3+ term structure while allocating paid amount and keeping remaining balance accurate
+  let leftToAllocate = paid;
+  const updated = existingTerms.map((t, idx) => {
+    const amt = round2(t.amount || 0);
+    if (leftToAllocate >= amt - 0.01 && amt > 0) {
+      leftToAllocate = round2(leftToAllocate - amt);
+      return { ...t, termLabel: t.termLabel || `Term ${idx + 1}`, status: 'Paid' };
+    }
+    return { ...t, termLabel: t.termLabel || `Term ${idx + 1}`, status: 'Pending' };
+  });
+  return updated;
 }
 
 async function createInvoice(data, user) {
@@ -91,14 +154,71 @@ async function createInvoice(data, user) {
 
   const addr = client.address || {};
   const billingAddr = [addr.line1, addr.line2, addr.city].filter(Boolean).join(', ');
-  const termsList = Array.isArray(data.paymentTerms) ? data.paymentTerms : [];
+  const issueDateVal = data.issueDate ? new Date(data.issueDate) : new Date();
+  const dueDateVal =
+    data.dueDate
+      ? new Date(data.dueDate)
+      : new Date(Date.now() + (settings?.paymentSettings?.defaultPaymentTermsDays || 30) * 24 * 60 * 60 * 1000);
+
+  const initialPaid = Math.min(round2(data.initialPaymentReceived || 0), totalAmount);
+  let termsList = Array.isArray(data.paymentTerms) ? data.paymentTerms.map((t) => ({ ...t })) : [];
+
+  // Auto-calculate Term 2 outstanding amount when Term 1 / initial payment is received
+  if (initialPaid > 0 && initialPaid < totalAmount) {
+    termsList = syncTermsWithPaidAmount(termsList, totalAmount, initialPaid, dueDateVal);
+  } else if (termsList.length === 1 && Number(termsList[0].amount || 0) > 0 && Number(termsList[0].amount) < totalAmount) {
+    const remAmt = round2(totalAmount - Number(termsList[0].amount));
+    termsList.push({
+      termLabel: 'Term 2',
+      amount: remAmt,
+      dueDate: dueDateVal,
+      status: 'Pending',
+    });
+  }
+
   const partPaymentTypeText =
-    data.partPaymentTypeText ||
-    (termsList.length > 1
-      ? `${termsList.length} terms payment ${termsList.map((t, idx) => `${t.termLabel || `Term ${idx + 1}`} ${t.amount}`).join('. ')}`
-      : termsList.length === 1
-        ? `1 term payment ${termsList[0].amount}`
-        : 'Full Payment');
+    data.partPaymentTypeText || formatPartTermsText(termsList, totalAmount);
+
+  const ownerId =
+    data.assignedTo && mongoose.isValidObjectId(data.assignedTo)
+      ? data.assignedTo
+      : client.assignedTo;
+  const closedById =
+    data.closedBy && mongoose.isValidObjectId(data.closedBy)
+      ? data.closedBy
+      : client.closedBy || ownerId;
+
+  const [ownerUser, closedUser] = await Promise.all([
+    ownerId ? User.findById(ownerId).select('fullName employeeId').lean() : null,
+    closedById ? User.findById(closedById).select('fullName employeeId').lean() : null,
+  ]);
+
+  const clientOwnerName = ownerUser ? `${ownerUser.fullName}${ownerUser.employeeId ? ` (${ownerUser.employeeId})` : ''}` : '';
+  const closedByName = closedUser ? `${closedUser.fullName}${closedUser.employeeId ? ` (${closedUser.employeeId})` : ''}` : '';
+
+  const schemesArr = Array.isArray(data.schemes)
+    ? data.schemes.map((s) => String(s).trim()).filter(Boolean)
+    : data.schemeName
+      ? String(data.schemeName).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+  const schemeNameStr = schemesArr.length > 0 ? schemesArr.join(', ') : data.schemeName || '';
+
+  const clientPan = String(data.clientPan || client.businessDetails?.pan || '').toUpperCase().trim();
+  const clientAadhaar = String(data.clientAadhaar || client.aadhaarNumber || client.businessDetails?.aadhaar || '').replace(/\s+/g, '').trim();
+  const clientGstin = String(data.clientGstin || client.gstin || '').toUpperCase().trim();
+
+  const canAutoRecordInitial =
+    initialPaid > 0 && [ROLES.SUPER_ADMIN, ROLES.ADMIN].includes(user.role);
+  const effectivePaid = canAutoRecordInitial ? initialPaid : 0;
+  const effectiveRem = Math.max(0, round2(totalAmount - effectivePaid));
+  const initialStatus =
+    data.status === 'Draft'
+      ? 'Draft'
+      : effectivePaid >= totalAmount && totalAmount > 0
+        ? 'Paid'
+        : effectivePaid > 0
+          ? 'Partially Paid'
+          : 'Issued';
 
   const invoice = await withOptionalTransaction(async (session) => {
     const [inv] = await Invoice.create(
@@ -113,9 +233,16 @@ async function createInvoice(data, user) {
           clientBillingAddress: billingAddr,
           clientState: addr.state || '',
           clientPincode: addr.pincode || '',
-          clientGstin: client.gstin || '',
+          clientGstin,
+          clientPan,
+          clientAadhaar,
           application: data.applicationId || null,
-          assignedTo: client.assignedTo,
+          assignedTo: ownerId,
+          closedBy: closedById,
+          clientOwnerName,
+          closedByName,
+          schemes: schemesArr,
+          schemeName: schemeNameStr,
           items: computedItems,
           partPaymentTypeText,
           paymentTerms: termsList,
@@ -126,11 +253,11 @@ async function createInvoice(data, user) {
           igstAmount,
           totalGstAmount,
           totalAmount,
-          paidAmount: 0,
-          remainingAmount: totalAmount,
-          issueDate: data.issueDate || new Date(),
-          dueDate: data.dueDate || new Date(Date.now() + (settings?.paymentSettings?.defaultPaymentTermsDays || 30) * 24 * 60 * 60 * 1000),
-          status: data.status === 'Draft' ? 'Draft' : 'Issued',
+          paidAmount: effectivePaid,
+          remainingAmount: effectiveRem,
+          issueDate: issueDateVal,
+          dueDate: dueDateVal,
+          status: initialStatus,
           termsAndConditions:
             data.termsAndConditions || settings?.invoiceTemplate?.termsAndConditions || '',
           notes: data.notes || '',
@@ -139,6 +266,41 @@ async function createInvoice(data, user) {
       ],
       { session }
     );
+
+    if (canAutoRecordInitial) {
+      const paymentId = await nextSequenceId('payment', 'FB-PAY', 4, session);
+      const firstService = computedItems[0] || {};
+      const [payDoc] = await Payment.create(
+        [
+          {
+            paymentId,
+            client: client._id,
+            clientName: client.clientName,
+            invoice: inv._id,
+            invoiceNumber: inv.invoiceNumber,
+            service: firstService.service || null,
+            serviceName: firstService.description || '',
+            totalAgreedAmount: totalAmount,
+            gstAmount: totalGstAmount,
+            amountReceived: initialPaid,
+            remainingAmount: effectiveRem,
+            paymentDate: issueDateVal,
+            dueDate: dueDateVal,
+            paymentMode: data.paymentMode || 'Bank Transfer',
+            transactionReference: data.transactionReference || 'INITIAL-PAYMENT',
+            assignedTo: ownerId,
+            paymentStatus: effectiveRem === 0 ? 'Paid' : 'Partially Paid',
+            verificationStatus: 'verified',
+            verifiedBy: user._id,
+            verifiedAt: new Date(),
+            verificationNotes: 'Initial payment recorded with invoice creation',
+            createdBy: user._id,
+          },
+        ],
+        { session }
+      );
+      await calculateCommissionForPayment(payDoc, session);
+    }
 
     await syncClientFinancials(client._id, session);
     return inv;
@@ -161,6 +323,13 @@ async function convertProformaToTaxInvoice(proformaId, user) {
     {
       clientId: proforma.client,
       applicationId: proforma.application,
+      assignedTo: proforma.assignedTo,
+      closedBy: proforma.closedBy,
+      schemes: proforma.schemes,
+      schemeName: proforma.schemeName,
+      clientPan: proforma.clientPan,
+      clientAadhaar: proforma.clientAadhaar,
+      clientGstin: proforma.clientGstin,
       invoiceType: 'Tax Invoice',
       parentProformaInvoice: proforma._id,
       gstType: proforma.gstType,
@@ -256,6 +425,60 @@ async function recalculateInvoiceAndClient(invoiceId, session = null) {
   invoice.paidAmount = paidAmount;
   invoice.remainingAmount = remainingAmount;
   invoice.status = status;
+
+  // Auto-sync payment terms when initial/partial payment is received so Term 2 displays outstanding balance
+  if (paidAmount > 0) {
+    const plainTerms = Array.isArray(invoice.paymentTerms)
+      ? invoice.paymentTerms.map((t) => (typeof t.toObject === 'function' ? t.toObject() : { ...t }))
+      : [];
+    const syncedTerms = syncTermsWithPaidAmount(plainTerms, invoice.totalAmount, paidAmount, invoice.dueDate);
+    invoice.paymentTerms = syncedTerms;
+    invoice.partPaymentTypeText = formatPartTermsText(syncedTerms, invoice.totalAmount);
+
+    if (invoice.application) {
+      const appDoc = await Application.findById(invoice.application).session(session);
+      if (appDoc && remainingAmount > 0) {
+        const currentAppTerms = Array.isArray(appDoc.paymentTerms) ? appDoc.paymentTerms : [];
+        if (currentAppTerms.length <= 2) {
+          const svcRef = currentAppTerms[0]?.service || appDoc.service || null;
+          const svcName = currentAppTerms[0]?.serviceName || appDoc.serviceName || '';
+          const svcColor = currentAppTerms[0]?.serviceColor || appDoc.serviceColor || '#0F2547';
+          const gstPct = appDoc.gstPercent ?? 18;
+          const pExcl = gstPct > 0 ? round2(paidAmount / (1 + gstPct / 100)) : paidAmount;
+          const rExcl = gstPct > 0 ? round2(remainingAmount / (1 + gstPct / 100)) : remainingAmount;
+          appDoc.paymentTerms = [
+            {
+              termLabel: 'Term 1',
+              amount: paidAmount,
+              amountExclGst: pExcl,
+              gstPercent: gstPct,
+              gstAmount: round2(paidAmount - pExcl),
+              service: svcRef,
+              serviceName: svcName,
+              serviceColor: svcColor,
+              dueDate: currentAppTerms[0]?.dueDate || null,
+              paymentStatus: 'Paid',
+            },
+            {
+              termLabel: 'Term 2',
+              amount: remainingAmount,
+              amountExclGst: rExcl,
+              gstPercent: gstPct,
+              gstAmount: round2(remainingAmount - rExcl),
+              service: svcRef,
+              serviceName: svcName,
+              serviceColor: svcColor,
+              dueDate: currentAppTerms[1]?.dueDate || invoice.dueDate || null,
+              paymentStatus: 'Pending',
+            },
+          ];
+          appDoc.paymentTerm = '2 Terms';
+          await appDoc.save({ session });
+        }
+      }
+    }
+  }
+
   await invoice.save({ session });
 
   await syncClientFinancials(invoice.client, session);
@@ -467,26 +690,101 @@ async function listInvoices(queryParams, user) {
   }
 
   const items = await Invoice.find(filter)
-    .populate('client', 'clientId clientName mobile email')
+    .populate('client', 'clientId clientName mobile email gstin aadhaarNumber businessDetails closedBy')
     .populate('assignedTo', 'fullName employeeId')
+    .populate('closedBy', 'fullName employeeId')
+    .populate('application', 'applicationId closeByEmployee identification schemeName schemes')
     .sort({ issueDate: -1 })
     .lean();
 
-  return items;
+  // Hydrate display fallbacks for older records + sync Term 2 when partially paid
+  return items.map((inv) => {
+    const c = inv.client || {};
+    const appDoc = inv.application || {};
+    const clientPan = inv.clientPan || appDoc.identification?.pan || c.businessDetails?.pan || '';
+    const clientAadhaar = inv.clientAadhaar || appDoc.identification?.aadhaar || c.aadhaarNumber || c.businessDetails?.aadhaar || '';
+    const clientGstin = inv.clientGstin || appDoc.identification?.gstin || c.gstin || '';
+    const clientOwnerName =
+      inv.clientOwnerName ||
+      (inv.assignedTo?.fullName ? `${inv.assignedTo.fullName}${inv.assignedTo.employeeId ? ` (${inv.assignedTo.employeeId})` : ''}` : '');
+    const closedByName =
+      inv.closedByName ||
+      (inv.closedBy?.fullName ? `${inv.closedBy.fullName}${inv.closedBy.employeeId ? ` (${inv.closedBy.employeeId})` : ''}` : clientOwnerName);
+    const terms =
+      inv.paidAmount > 0 && inv.remainingAmount > 0 && (!inv.paymentTerms || inv.paymentTerms.length <= 1)
+        ? syncTermsWithPaidAmount(inv.paymentTerms, inv.totalAmount, inv.paidAmount, inv.dueDate)
+        : inv.paymentTerms;
+    return {
+      ...inv,
+      clientPan,
+      clientAadhaar,
+      clientGstin,
+      clientOwnerName,
+      closedByName,
+      paymentTerms: terms,
+      partPaymentTypeText:
+        terms && terms.length > 1 && inv.paidAmount > 0
+          ? formatPartTermsText(terms, inv.totalAmount)
+          : inv.partPaymentTypeText,
+    };
+  });
 }
 
 async function getInvoicePdf(id, user) {
-  const invoice = await Invoice.findById(id).lean();
+  const invoice = await Invoice.findById(id)
+    .populate('assignedTo', 'fullName employeeId')
+    .populate('closedBy', 'fullName employeeId')
+    .lean();
   if (!invoice) throw new AppError('Invoice not found', 404, 'NOT_FOUND');
-  await assertRecordAccess(user, invoice.assignedTo);
+  await assertRecordAccess(user, invoice.assignedTo?._id || invoice.assignedTo);
 
-  const [client, settings] = await Promise.all([
-    Client.findById(invoice.client).lean(),
+  const [client, settings, application] = await Promise.all([
+    Client.findById(invoice.client)
+      .populate('assignedTo', 'fullName employeeId')
+      .populate('closedBy', 'fullName employeeId')
+      .lean(),
     Setting.findOne({ key: 'global' }).lean(),
+    invoice.application
+      ? Application.findById(invoice.application)
+          .populate('assignedTo', 'fullName employeeId')
+          .populate('closeByEmployee', 'fullName employeeId')
+          .lean()
+      : null,
   ]);
 
+  const resolvedTerms =
+    invoice.paidAmount > 0
+      ? syncTermsWithPaidAmount(invoice.paymentTerms || [], invoice.totalAmount, invoice.paidAmount, invoice.dueDate)
+      : invoice.paymentTerms || [];
+
+  const ownerUser = invoice.assignedTo?.fullName ? invoice.assignedTo : client?.assignedTo;
+  const closedUser = invoice.closedBy?.fullName
+    ? invoice.closedBy
+    : application?.closeByEmployee?.fullName
+      ? application.closeByEmployee
+      : client?.closedBy;
+
+  const hydratedInvoice = {
+    ...invoice,
+    clientPan: invoice.clientPan || application?.identification?.pan || client?.businessDetails?.pan || '',
+    clientAadhaar:
+      invoice.clientAadhaar || application?.identification?.aadhaar || client?.aadhaarNumber || client?.businessDetails?.aadhaar || '',
+    clientGstin: invoice.clientGstin || application?.identification?.gstin || client?.gstin || '',
+    clientOwnerName:
+      invoice.clientOwnerName ||
+      (ownerUser?.fullName ? `${ownerUser.fullName}${ownerUser.employeeId ? ` (${ownerUser.employeeId})` : ''}` : ''),
+    closedByName:
+      invoice.closedByName ||
+      (closedUser?.fullName ? `${closedUser.fullName}${closedUser.employeeId ? ` (${closedUser.employeeId})` : ''}` : ''),
+    paymentTerms: resolvedTerms,
+    partPaymentTypeText:
+      resolvedTerms.length > 0 && (invoice.paidAmount > 0 || !invoice.partPaymentTypeText)
+        ? formatPartTermsText(resolvedTerms, invoice.totalAmount)
+        : invoice.partPaymentTypeText,
+  };
+
   const buffer = await generateInvoicePdfBuffer(
-    invoice,
+    hydratedInvoice,
     client,
     settings?.companyProfile || {},
     settings?.invoiceTemplate || {}

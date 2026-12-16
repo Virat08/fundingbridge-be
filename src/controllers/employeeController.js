@@ -39,6 +39,14 @@ exports.list = asyncHandler(async (req, res) => {
   res.json({ success: true, data: items });
 });
 
+exports.listOptions = asyncHandler(async (_req, res) => {
+  const items = await User.find({ status: 'active' })
+    .select('_id employeeId fullName role designation')
+    .sort({ fullName: 1 })
+    .lean();
+  res.json({ success: true, data: items });
+});
+
 exports.create = asyncHandler(async (req, res) => {
   const data = req.body;
   const requestedRole = data.role || ROLES.SALES_EXECUTIVE;

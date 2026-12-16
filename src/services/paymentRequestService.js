@@ -14,6 +14,7 @@ const { recalculateInvoiceAndClient } = require('./financeService');
 const { calculateCommissionForPayment } = require('./commissionService');
 const { postScoreLedgerForVerifiedPayment } = require('./scoreLedgerService');
 const { createNotification } = require('./notificationService');
+const { createClient } = require('./clientService');
 const { withOptionalTransaction } = require('../config/db');
 const { ROLES } = require('../config/roles');
 
@@ -40,9 +41,16 @@ async function expireStaleRequests() {
 }
 
 async function createPaymentRequest(data, user) {
-  const client = await Client.findById(data.clientId);
-  if (!client) throw new AppError('Client not found', 404, 'CLIENT_NOT_FOUND');
-  await assertRecordAccess(user, client.assignedTo);
+  let client = null;
+  if (data.clientId && mongoose.isValidObjectId(data.clientId)) {
+    client = await Client.findById(data.clientId);
+    if (!client) throw new AppError('Client not found', 404, 'CLIENT_NOT_FOUND');
+    await assertRecordAccess(user, client.assignedTo);
+  } else if (data.newClient) {
+    client = await createClient(data.newClient, user);
+  } else {
+    throw new AppError('Client or New Client details are required', 400, 'CLIENT_REQUIRED');
+  }
 
   let app = null;
   if (data.applicationId && mongoose.isValidObjectId(data.applicationId)) {
@@ -95,6 +103,8 @@ async function createPaymentRequest(data, user) {
     clientName: client.clientName,
     application: app ? app._id : null,
     service: svc ? svc._id : null,
+    schemes: Array.isArray(data.schemes) ? data.schemes.map((s) => String(s).trim()).filter(Boolean) : [],
+    schemeName: Array.isArray(data.schemes) && data.schemes.length > 0 ? data.schemes.join(', ') : data.schemeName || '',
     employee: client.assignedTo || user._id,
     baseAmount,
     discountAmount,

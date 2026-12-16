@@ -163,6 +163,7 @@ router.patch('/payments/:id/verify', authorize(PERMISSIONS.PAYMENTS_VERIFY), pay
 
 // Employees & Hierarchy
 router.get('/employees', empCtrl.list);
+router.get('/employees/options', empCtrl.listOptions);
 router.post('/employees', authorize(PERMISSIONS.EMPLOYEES_CREATE), validate(schemas.createEmployeeSchema), empCtrl.create);
 router.get('/employees/:id', empCtrl.getProfile);
 router.patch('/employees/:id', authorize(PERMISSIONS.EMPLOYEES_MANAGE), empCtrl.update);

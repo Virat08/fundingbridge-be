@@ -18,6 +18,8 @@ const paymentRequestSchema = new mongoose.Schema(
     clientName: { type: String, required: true, trim: true },
     application: { type: mongoose.Schema.Types.ObjectId, ref: 'Application', default: null, index: true },
     service: { type: mongoose.Schema.Types.ObjectId, ref: 'Service', default: null },
+    schemes: [{ type: String, trim: true }],
+    schemeName: { type: String, trim: true, default: '' },
     invoice: { type: mongoose.Schema.Types.ObjectId, ref: 'Invoice', default: null },
     employee: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     baseAmount: { type: Number, required: true, min: 0 },

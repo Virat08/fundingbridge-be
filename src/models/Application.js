@@ -61,6 +61,7 @@ const applicationSchema = new mongoose.Schema(
     serviceName: { type: String, required: true, trim: true },
     serviceColor: { type: String, default: '#0F2547' },
     schemeName: { type: String, trim: true, default: '' },
+    schemes: [{ type: String, trim: true }],
     applicationTitle: { type: String, required: true, trim: true, maxlength: 220 },
     applicationDescription: { type: String, trim: true, default: '' },
     projectDetails: { type: String, trim: true, default: '' },
@@ -75,6 +76,7 @@ const applicationSchema = new mongoose.Schema(
     paymentTerms: [paymentTermItemSchema],
     owners: [ownerItemSchema],
     identification: {
+      aadhaar: { type: String, trim: true, default: '' },
       pan: { type: String, trim: true, uppercase: true, default: '' },
       gstin: { type: String, trim: true, uppercase: true, default: '' },
       cin: { type: String, trim: true, uppercase: true, default: '' },

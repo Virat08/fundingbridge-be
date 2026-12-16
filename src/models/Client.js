@@ -13,6 +13,7 @@ const clientSchema = new mongoose.Schema(
       companyName: { type: String, trim: true, default: '' },
       industry: { type: String, trim: true, default: '' },
       pan: { type: String, trim: true, uppercase: true, default: '' },
+      aadhaar: { type: String, trim: true, default: '' },
       udyamNumber: { type: String, trim: true, uppercase: true, default: '' },
       cin: { type: String, trim: true, uppercase: true, default: '' },
       annualTurnover: { type: Number, default: 0, min: 0 },
@@ -24,6 +25,7 @@ const clientSchema = new mongoose.Schema(
       state: { type: String, trim: true, default: '' },
       pincode: { type: String, trim: true, default: '' },
     },
+    aadhaarNumber: { type: String, trim: true, default: '', index: true },
     gstin: { type: String, trim: true, uppercase: true, default: '', index: true },
     servicesPurchased: [
       {
@@ -35,6 +37,7 @@ const clientSchema = new mongoose.Schema(
       },
     ],
     assignedTo: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    closedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null, index: true },
     sourceLead: { type: mongoose.Schema.Types.ObjectId, ref: 'Lead', default: null },
     totalAgreedFees: { type: Number, default: 0, min: 0 },
     totalAmountPaid: { type: Number, default: 0, min: 0 },

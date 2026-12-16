@@ -72,6 +72,7 @@ async function convertLeadToClient(leadId, payload = {}, user) {
         businessType: lead.businessType || '',
         companyName: lead.companyName || lead.businessName,
         pan: payload.pan || '',
+        aadhaar: payload.aadhaarNumber || payload.aadhaar || '',
         udyamNumber: payload.udyamNumber || '',
       },
       address: {
@@ -80,9 +81,11 @@ async function convertLeadToClient(leadId, payload = {}, user) {
         state: payload.state || lead.state || '',
         pincode: payload.pincode || '',
       },
+      aadhaarNumber: payload.aadhaarNumber || payload.aadhaar || '',
       gstin: payload.gstin ? String(payload.gstin).toUpperCase().trim() : '',
       servicesPurchased: serviceList,
       assignedTo: lead.assignedTo || user._id,
+      closedBy: payload.closedBy || user._id,
       sourceLead: lead._id,
       totalAgreedFees,
       totalAmountPaid: 0,
@@ -147,7 +150,7 @@ async function checkDuplicateClient({ mobile, email, pan, gstin }, user) {
   if (orConds.length === 0) return { duplicate: null };
 
   const match = await Client.findOne({ $or: orConds })
-    .select('clientId clientName contactPerson mobile email gstin businessDetails address assignedTo')
+    .select('clientId clientName contactPerson mobile email gstin aadhaarNumber businessDetails address assignedTo closedBy')
     .lean();
   if (!match) return { duplicate: null };
 
@@ -207,10 +210,12 @@ async function createClient(data, user) {
   const totalAgreedFees = Number(data.totalAgreedFees || 0);
   const assignedTo = user.role === ROLES.SALES_EXECUTIVE ? user._id : data.assignedTo || user._id;
 
+  const aadhaarClean = String(data.aadhaarNumber || data.businessDetails?.aadhaar || '').replace(/\s+/g, '').trim();
   const businessDetails = {
     ...(data.businessDetails || {}),
     ...(data.businessType ? { businessType: data.businessType } : {}),
     ...(data.pan ? { pan: String(data.pan).toUpperCase().trim() } : {}),
+    ...(aadhaarClean ? { aadhaar: aadhaarClean } : {}),
   };
 
   const address = {
@@ -221,6 +226,11 @@ async function createClient(data, user) {
     ...(data.pincode !== undefined ? { pincode: data.pincode } : {}),
   };
 
+  const closedBy =
+    data.closedBy && mongoose.isValidObjectId(data.closedBy)
+      ? data.closedBy
+      : assignedTo;
+
   return Client.create({
     clientId,
     clientName: data.clientName,
@@ -230,9 +240,11 @@ async function createClient(data, user) {
     email: data.email ? data.email.trim().toLowerCase() : '',
     businessDetails,
     address,
+    aadhaarNumber: aadhaarClean,
     gstin: data.gstin ? String(data.gstin).toUpperCase().trim() : '',
     notes: data.notes || '',
     assignedTo,
+    closedBy,
     totalAgreedFees,
     totalAmountPaid: 0,
     outstandingAmount: totalAgreedFees,
@@ -273,6 +285,7 @@ async function listClients(queryParams, user) {
   const [items, total] = await Promise.all([
     Client.find(filter)
       .populate('assignedTo', 'fullName employeeId email')
+      .populate('closedBy', 'fullName employeeId email')
       .sort({ [sortField]: sortOrder })
       .skip((page - 1) * limit)
       .limit(limit)
@@ -316,6 +329,7 @@ async function getClientProfile(id, user) {
   if (!mongoose.isValidObjectId(id)) throw new AppError('Invalid client ID', 400, 'INVALID_ID');
   const client = await Client.findById(id)
     .populate('assignedTo', 'fullName employeeId email mobile')
+    .populate('closedBy', 'fullName employeeId email')
     .populate('servicesPurchased.service', 'name category basePrice gstPercent')
     .populate('communicationHistory.loggedBy', 'fullName employeeId');
   if (!client) throw new AppError('Client not found', 404, 'NOT_FOUND');
@@ -336,12 +350,21 @@ async function updateClient(id, updates, user) {
   if (!client) throw new AppError('Client not found', 404, 'NOT_FOUND');
   await assertRecordAccess(user, client.assignedTo);
 
-  const allowed = ['clientName', 'contactPerson', 'alternateMobile', 'email', 'businessDetails', 'address', 'gstin', 'status'];
+  const allowed = ['clientName', 'contactPerson', 'alternateMobile', 'email', 'businessDetails', 'address', 'gstin', 'aadhaarNumber', 'closedBy', 'status'];
   if (user.role !== ROLES.SALES_EXECUTIVE) {
     allowed.push('assignedTo', 'totalAgreedFees');
   }
   for (const f of allowed) {
     if (updates[f] !== undefined) client[f] = updates[f];
+  }
+  if (updates.pan !== undefined) {
+    client.businessDetails = client.businessDetails || {};
+    client.businessDetails.pan = String(updates.pan || '').toUpperCase().trim();
+  }
+  if (updates.aadhaarNumber !== undefined) {
+    client.businessDetails = client.businessDetails || {};
+    client.businessDetails.aadhaar = String(updates.aadhaarNumber || '').replace(/\s+/g, '').trim();
+    client.aadhaarNumber = client.businessDetails.aadhaar;
   }
   client.outstandingAmount = Math.max(0, Math.round((client.totalAgreedFees - client.totalAmountPaid) * 100) / 100);
   await client.save();

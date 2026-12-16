@@ -115,6 +115,7 @@ const createApplicationSchema = z.object({
   serviceId: z.string().optional().nullable(),
   serviceName: z.string().optional(),
   schemeName: z.string().optional(),
+  schemes: z.array(z.string()).optional(),
   applicationTitle: z.string().optional(),
   applicationDescription: z.string().optional(),
   projectDetails: z.string().optional(),
@@ -125,37 +126,79 @@ const createApplicationSchema = z.object({
   gstPercent: z.coerce.number().min(0).max(100).optional(),
   paymentTerm: z.string().optional(),
   paymentTerms: z.array(z.any()).optional(),
+  initialPaymentAmount: z.coerce.number().min(0).optional(),
   owners: z.array(z.any()).optional(),
   identification: z.any().optional(),
   internalRemarksText: z.string().optional(),
   applicationDate: z.string().optional(),
   autoGenerateInvoice: z.boolean().optional(),
-  assignedTo: z.string().optional(),
+  assignedTo: z.string().optional().nullable(),
+  closeByEmployee: z.string().optional().nullable(),
   teamMembers: z.array(z.string()).optional(),
   nextActionDate: z.string().optional().nullable(),
   nextActionNote: z.string().optional(),
   portalReferenceNumber: z.string().optional(),
 });
 
-const createPaymentRequestSchema = z.object({
-  clientId: z.string().min(1, 'Client ID is required'),
-  applicationId: z.string().optional().nullable(),
-  serviceId: z.string().optional().nullable(),
-  description: z.string().min(2, 'Description is required'),
-  baseAmount: z.coerce.number().positive('Base amount must be positive'),
-  discountAmount: z.coerce.number().min(0).optional(),
-  gstPercent: z.coerce.number().min(0).max(100).optional(),
-  amount: z.coerce.number().positive().optional(),
-  generateLink: z.boolean().optional(),
-  expiresAt: z.string().optional(),
-});
+const createPaymentRequestSchema = z
+  .object({
+    clientId: z.string().optional().nullable(),
+    newClient: z
+      .object({
+        clientName: z.string().min(1, 'Client/Company name is required'),
+        contactPerson: z.string().min(1, 'Contact person is required'),
+        mobile: z.string().min(7, 'Valid mobile number is required'),
+        alternateMobile: z.string().optional(),
+        email: z.string().optional(),
+        businessType: z.string().optional(),
+        pan: z.string().optional(),
+        aadhaarNumber: z.string().optional(),
+        gstin: z.string().optional(),
+        addressLine1: z.string().optional(),
+        city: z.string().optional(),
+        state: z.string().optional(),
+        pincode: z.string().optional(),
+        closedBy: z.string().optional().nullable(),
+      })
+      .optional()
+      .nullable(),
+    applicationId: z.string().optional().nullable(),
+    serviceId: z.string().optional().nullable(),
+    schemes: z.array(z.string()).optional(),
+    schemeName: z.string().optional(),
+    description: z.string().min(2, 'Description is required'),
+    baseAmount: z.coerce.number().positive('Base amount must be positive'),
+    discountAmount: z.coerce.number().min(0).optional(),
+    gstPercent: z.coerce.number().min(0).max(100).optional(),
+    amount: z.coerce.number().positive().optional(),
+    generateLink: z.boolean().optional(),
+    expiresAt: z.string().optional(),
+  })
+  .refine((d) => Boolean(d.clientId || d.newClient), {
+    message: 'Either an existing Client ID or New Client details are required',
+  });
 
 const createInvoiceSchema = z.object({
   clientId: z.string().min(1, 'Client ID is required'),
   applicationId: z.string().optional().nullable(),
+  invoiceType: z.enum(['Proforma Invoice', 'Tax Invoice', 'Credit Note']).optional(),
   gstType: z.enum(['CGST_SGST', 'IGST', 'NONE']).optional(),
   dueDate: z.string().optional(),
+  issueDate: z.string().optional(),
   notes: z.string().optional(),
+  termsAndConditions: z.string().optional(),
+  partPaymentTypeText: z.string().optional(),
+  paymentTerms: z.array(z.any()).optional(),
+  initialPaymentReceived: z.coerce.number().min(0).optional(),
+  paymentMode: z.string().optional(),
+  transactionReference: z.string().optional(),
+  assignedTo: z.string().optional().nullable(),
+  closedBy: z.string().optional().nullable(),
+  schemes: z.array(z.string()).optional(),
+  schemeName: z.string().optional(),
+  clientPan: z.string().optional(),
+  clientAadhaar: z.string().optional(),
+  clientGstin: z.string().optional(),
   items: z
     .array(
       z.object({

@@ -116,6 +116,79 @@ async function createApplication(data, user) {
     data.serviceName ||
     'Consulting Service';
 
+  // Auto-calculate Term 2 with outstanding amount if Term 1 initial payment is received and < agreedAmount
+  const initialPaidTermsSum = normalizedTerms
+    .filter((t) => t.paymentStatus === 'Paid')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+  if (
+    agreedAmount > 0 &&
+    initialPaidTermsSum > 0 &&
+    initialPaidTermsSum < agreedAmount &&
+    normalizedTerms.length === 1
+  ) {
+    const remIncl = round2(agreedAmount - initialPaidTermsSum);
+    const remExcl = defaultGst > 0 ? round2(remIncl / (1 + defaultGst / 100)) : remIncl;
+    const remGst = round2(remIncl - remExcl);
+    normalizedTerms.push({
+      termLabel: 'Term 2',
+      amount: remIncl,
+      amountExclGst: remExcl,
+      gstPercent: defaultGst,
+      gstAmount: remGst,
+      service: serviceDoc ? serviceDoc._id : null,
+      serviceName: primaryServiceName,
+      serviceColor: serviceDoc?.color || '#0F2547',
+      dueDate: null,
+      paymentStatus: 'Pending',
+      proofDocument: null,
+      proofFilename: '',
+    });
+  }
+
+  const normalizedSchemes = Array.isArray(data.schemes)
+    ? data.schemes.map((s) => String(s).trim()).filter(Boolean)
+    : data.schemeName
+      ? String(data.schemeName).split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+  const schemeNameStr = normalizedSchemes.length > 0 ? normalizedSchemes.join(', ') : data.schemeName || '';
+
+  const ident = {
+    aadhaar: String(data.identification?.aadhaar || client.aadhaarNumber || client.businessDetails?.aadhaar || '').replace(/\s+/g, '').trim(),
+    pan: String(data.identification?.pan || client.businessDetails?.pan || '').toUpperCase().trim(),
+    gstin: String(data.identification?.gstin || client.gstin || '').toUpperCase().trim(),
+    cin: String(data.identification?.cin || client.businessDetails?.cin || '').toUpperCase().trim(),
+    udyamNumber: String(data.identification?.udyamNumber || client.businessDetails?.udyamNumber || '').toUpperCase().trim(),
+    startupIndiaNumber: String(data.identification?.startupIndiaNumber || '').toUpperCase().trim(),
+    otherRegistrations: String(data.identification?.otherRegistrations || '').trim(),
+  };
+
+  // Persist newly captured KYC IDs / closedBy onto Client if missing
+  let clientDirty = false;
+  if (ident.aadhaar && !client.aadhaarNumber) {
+    client.aadhaarNumber = ident.aadhaar;
+    client.businessDetails = client.businessDetails || {};
+    client.businessDetails.aadhaar = ident.aadhaar;
+    clientDirty = true;
+  }
+  if (ident.pan && !client.businessDetails?.pan) {
+    client.businessDetails = client.businessDetails || {};
+    client.businessDetails.pan = ident.pan;
+    clientDirty = true;
+  }
+  if (ident.gstin && !client.gstin) {
+    client.gstin = ident.gstin;
+    clientDirty = true;
+  }
+  const closeById =
+    data.closeByEmployee && mongoose.isValidObjectId(data.closeByEmployee)
+      ? data.closeByEmployee
+      : client.closedBy || null;
+  if (closeById && !client.closedBy) {
+    client.closedBy = closeById;
+    clientDirty = true;
+  }
+  if (clientDirty) await client.save();
+
   const app = await Application.create({
     applicationId,
     client: client._id,
@@ -124,7 +197,8 @@ async function createApplication(data, user) {
     service: serviceDoc ? serviceDoc._id : null,
     serviceName: primaryServiceName,
     serviceColor: serviceDoc?.color || normalizedTerms[0]?.serviceColor || '#0F2547',
-    schemeName: data.schemeName || '',
+    schemeName: schemeNameStr,
+    schemes: normalizedSchemes,
     applicationTitle: data.applicationTitle || `${primaryServiceName} - ${client.clientName}`,
     applicationDescription: data.applicationDescription || '',
     projectDetails: data.projectDetails || '',
@@ -140,19 +214,14 @@ async function createApplication(data, user) {
       (normalizedTerms.length > 0 ? `${normalizedTerms.length} Terms` : 'Term 1'),
     paymentTerms: normalizedTerms,
     owners: Array.isArray(data.owners) ? data.owners : [],
-    identification: data.identification || {
-      pan: client.businessDetails?.pan || '',
-      gstin: client.gstin || '',
-      cin: client.businessDetails?.cin || '',
-      udyamNumber: client.businessDetails?.udyamNumber || '',
-    },
+    identification: ident,
     paymentStatus: data.paymentStatus || 'Pending',
     verificationStatus: 'Not Submitted',
     serviceDeduction: Number(
       data.serviceDeduction ?? (totalServiceDeduction || serviceDoc?.serviceDeduction || 0)
     ),
     sharedGiven: Number(data.sharedGiven || 0),
-    closeByEmployee: data.closeByEmployee || null,
+    closeByEmployee: closeById,
     assignedTo,
     teamMembers: Array.isArray(data.teamMembers) ? data.teamMembers : [],
     applicationDate: data.applicationDate ? new Date(data.applicationDate) : new Date(),
@@ -182,6 +251,13 @@ async function createApplication(data, user) {
       {
         clientId: client._id,
         applicationId: app._id,
+        assignedTo,
+        closedBy: closeById,
+        schemes: normalizedSchemes,
+        schemeName: schemeNameStr,
+        clientPan: ident.pan,
+        clientAadhaar: ident.aadhaar,
+        clientGstin: ident.gstin,
         invoiceType: 'Proforma Invoice',
         paymentTerms: normalizedTerms.map((t) => ({
           termLabel: t.termLabel,
@@ -192,7 +268,7 @@ async function createApplication(data, user) {
         items: [
           {
             serviceId: serviceDoc?._id || null,
-            description: primaryServiceName,
+            description: schemeNameStr ? `${primaryServiceName} (${schemeNameStr})` : primaryServiceName,
             quantity: 1,
             unitPrice: totalExclGst,
             gstPercent: defaultGst,
@@ -220,8 +296,9 @@ async function createApplication(data, user) {
   }
 
   const createdApp = await Application.findById(app._id)
-    .populate('client', 'clientId clientName contactPerson mobile email gstin address')
+    .populate('client', 'clientId clientName contactPerson mobile email gstin aadhaarNumber businessDetails address closedBy')
     .populate('assignedTo', 'fullName employeeId role')
+    .populate('closeByEmployee', 'fullName employeeId role')
     .populate('service', 'name category color sellingPrice basePrice gstPercent serviceDeduction')
     .lean();
 
@@ -281,8 +358,9 @@ async function listApplications(queryParams, user) {
 
   const [items, total] = await Promise.all([
     Application.find(filter)
-      .populate('client', 'clientId clientName contactPerson mobile email')
+      .populate('client', 'clientId clientName contactPerson mobile email aadhaarNumber gstin businessDetails')
       .populate('assignedTo', 'fullName employeeId')
+      .populate('closeByEmployee', 'fullName employeeId')
       .populate('service', 'name category color serviceDeduction')
       .sort({ [sortField]: sortOrder })
       .skip((page - 1) * limit)
@@ -337,8 +415,9 @@ async function exportApplicationsExcel(queryParams, user) {
 async function getApplicationById(id, user) {
   if (!mongoose.isValidObjectId(id)) throw new AppError('Invalid application ID', 400, 'INVALID_ID');
   const app = await Application.findById(id)
-    .populate('client', 'clientId clientName contactPerson mobile email gstin address')
+    .populate('client', 'clientId clientName contactPerson mobile email gstin aadhaarNumber businessDetails address closedBy')
     .populate('assignedTo', 'fullName employeeId email role')
+    .populate('closeByEmployee', 'fullName employeeId email role')
     .populate('teamMembers', 'fullName employeeId role')
     .populate('service', 'name category color basePrice gstPercent serviceDeduction eligibilityInfo')
     .populate('documents')
@@ -421,6 +500,7 @@ async function updateApplication(id, updates, user) {
 
   const fields = [
     'schemeName',
+    'schemes',
     'applicationTitle',
     'applicationDescription',
     'fundingRequired',
@@ -429,9 +509,14 @@ async function updateApplication(id, updates, user) {
     'nextActionNote',
     'portalReferenceNumber',
     'teamMembers',
+    'closeByEmployee',
   ];
   if (user.role !== ROLES.SALES_EXECUTIVE) {
-    fields.push('assignedTo', 'agreedAmount', 'serviceDeduction', 'sharedGiven', 'closeByEmployee');
+    fields.push('assignedTo', 'agreedAmount', 'serviceDeduction', 'sharedGiven');
+  }
+  if (Array.isArray(updates.schemes)) {
+    app.schemes = updates.schemes.map((s) => String(s).trim()).filter(Boolean);
+    app.schemeName = app.schemes.join(', ');
   }
 
   for (const f of fields) {
