@@ -11,7 +11,7 @@
     "setup:admin": "node src/scripts/setupAdmin.js",
     "seed:prod": "node src/scripts/seedProductionAdmin.js",
     "seed:dev": "node src/scripts/seedDev.js",
-    "test": "node --test tests/acceptance.test.js tests/cloudinary.test.js tests/seedProductionAdmin.test.js"
+    "test": "node --test tests/acceptance.test.js tests/cloudinary.test.js tests/seedProductionAdmin.test.js tests/metaExcelImport.test.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

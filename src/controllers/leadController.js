@@ -136,16 +136,23 @@ exports.remove = asyncHandler(async (req, res) => {
   res.json({ success: true, data: result });
 });
 
-exports.downloadTemplate = asyncHandler(async (_req, res) => {
-  const buffer = await excelService.generateTemplateBuffer();
+exports.downloadTemplate = asyncHandler(async (req, res) => {
+  const templateType = String(req.query.template || '11col').toLowerCase();
+  const buffer = await excelService.generateTemplateBuffer(templateType);
+  const filename =
+    templateType === 'meta'
+      ? 'fundingbridge-meta-leads-template.xlsx'
+      : 'fundingbridge-leads-template.xlsx';
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-  res.setHeader('Content-Disposition', 'attachment; filename="fundingbridge-leads-template.xlsx"');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
   res.send(Buffer.from(buffer));
 });
 
 exports.previewExcel = asyncHandler(async (req, res) => {
   if (!req.file) throw new AppError('Excel file is required', 400, 'FILE_REQUIRED');
   const preview = await excelService.parseAndValidateExcel(req.file.buffer, {
+    fileName: req.file.originalname,
+    sheetScope: req.body?.sheetScope || 'all',
     importHistoricalStatusRemarks: req.body?.importHistoricalStatusRemarks === 'true',
   });
   res.json({ success: true, data: preview });
@@ -162,10 +169,11 @@ exports.importExcel = asyncHandler(async (req, res) => {
   const result = await excelService.commitExcelImport({
     buffer: req.file.buffer,
     fileName: req.file.originalname,
-    distributionMode: req.body.distributionMode || 'unassigned',
+    distributionMode: req.body.distributionMode || 'equal_distribution',
     employeeIds,
     skipDuplicates: req.body.skipDuplicates !== 'false',
     importHistoricalStatusRemarks: req.body.importHistoricalStatusRemarks === 'true',
+    sheetScope: req.body?.sheetScope || 'all',
     user: req.user,
   });
   await logAudit({
