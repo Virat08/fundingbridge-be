@@ -70,6 +70,10 @@ test('CLD-01: cloudinaryService selects correct resource types, folders, and sig
   const imgId = cloudinaryService.buildPublicId('Receipt Image.png', 'image', false);
   assert.match(imgId, /^receipt-image-[a-f0-9]+$/);
 
+  const prevUrl = process.env.CLOUDINARY_URL;
+  const prevEnvUrl = env.CLOUDINARY_URL;
+  process.env.CLOUDINARY_URL = '';
+  env.CLOUDINARY_URL = '';
   process.env.CLOUDINARY_CLOUD_NAME = 'testcloud';
   process.env.CLOUDINARY_API_KEY = 'testkey123';
   process.env.CLOUDINARY_API_SECRET = 'testsecret456';
@@ -82,6 +86,8 @@ test('CLD-01: cloudinaryService selects correct resource types, folders, and sig
     resourceType: 'raw',
     deliveryType: 'authenticated',
   });
+  process.env.CLOUDINARY_URL = prevUrl || '';
+  env.CLOUDINARY_URL = prevEnvUrl || '';
   assert.ok(signed.includes('https://api.cloudinary.com/v1_1/testcloud/raw/download'));
   assert.ok(signed.includes('signature='));
   assert.ok(signed.includes('type=authenticated'));

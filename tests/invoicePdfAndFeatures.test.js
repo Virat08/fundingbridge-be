@@ -162,14 +162,17 @@ test('PDF-01: Single-page Invoice PDF with Identification, Employee Ownership, M
   assert.equal(pdfRes.status, 200);
   const { raw, decoded } = decodePdfHexText(pdfRes.body);
   assert.ok(raw.includes('/Count 1'), `Expected single-page PDF (/Count 1), got raw snippet`);
-  assert.ok(decoded.includes('456789123456'), 'PDF must display Aadhaar number');
-  assert.ok(decoded.includes('ABBFB5329H'), 'PDF must display PAN number');
+  assert.ok(decoded.includes('PROFORMA INVOICE'), 'PDF must display PROFORMA INVOICE heading');
+  assert.ok(decoded.includes('ABDUL RAQEEB JALEEL'), 'PDF must display Represented by contact person');
   assert.ok(decoded.includes('29ABBFB5329H1ZG'), 'PDF must display GSTIN');
-  assert.ok(decoded.includes('Prabhat Kumar'), 'PDF must display Client Owner');
-  assert.ok(decoded.includes('Nishant Verma'), 'PDF must display Closed By employee');
-  assert.ok(decoded.includes('CGTMSE, SIDBI'), 'PDF must display selected schemes');
-  assert.ok(decoded.includes('Term 1: Rs 11,800'), 'PDF must display Term 1 paid amount');
-  assert.ok(decoded.includes('Term 2: Rs 17,700'), 'PDF must auto-display Term 2 outstanding amount');
+  assert.ok(!decoded.includes('456789123456'), 'PDF BILLING TO must NOT include Aadhaar');
+  assert.ok(!decoded.includes('AGTPJ1845R') && !decoded.includes('PAN:'), 'PDF BILLING TO must NOT include PAN');
+  assert.ok(!decoded.includes('Idris Cottage') && !decoded.includes('560077'), 'PDF BILLING TO must NOT include address');
+  assert.ok(!decoded.includes('Prabhat Kumar') && !decoded.includes('Nishant Verma'), 'PDF must NOT include Employee Ownership');
+  assert.ok(!decoded.includes('CGTMSE, SIDBI') && !decoded.includes('OWNERSHIP'), 'PDF must NOT include Schemes / Ownership block');
+  assert.ok(decoded.includes('CONSULTANCY & PROFESSIONAL SERVICE CHARGES'), 'PDF must match service charges header');
+  assert.ok(decoded.includes('TOTAL AMOUNT PAID (TERM 1)'), 'PDF must show Term 1 initial payment received');
+  assert.ok(decoded.includes('Balance Payable (Term 2)'), 'PDF must auto-display Term 2 outstanding balance');
   assert.ok(decoded.includes('88881110051'), 'PDF must preserve bank account');
   assert.ok(decoded.includes('SCOPE OF SERVICES'), 'PDF must include Scope of Services section');
   assert.ok(decoded.includes('SCAN TO PAY'), 'PDF must include Scan to Pay QR section');
@@ -211,6 +214,88 @@ test('PDF-01: Single-page Invoice PDF with Identification, Employee Ownership, M
   const taxPdf = decodePdfHexText(taxPdfRes.body);
   assert.ok(taxPdf.raw.includes('/Count 1'), 'Tax Invoice PDF must fit cleanly on 1 page');
   assert.ok(taxPdf.decoded.includes('TAX INVOICE'), 'Tax Invoice PDF must show TAX INVOICE header');
+  assert.ok(taxPdf.decoded.includes('29ABBFB5329H1ZG'), 'Tax Invoice PDF must display GSTIN');
+  assert.ok(taxPdf.decoded.includes('TOTAL AMOUNT PAID (TERM 1)'), 'Tax Invoice PDF must reflect cleared Term 1 payment');
+  assert.ok(taxPdf.decoded.includes('Balance Payable (Term 2)'), 'Tax Invoice PDF must show Term 2 balance due');
+  assert.ok(!taxPdf.decoded.includes('456789123456'), 'Tax Invoice must NOT expose Aadhaar');
+  assert.ok(!taxPdf.decoded.includes('Idris Cottage') && !taxPdf.decoded.includes('560077'), 'Tax Invoice must NOT expose Address');
+  assert.ok(!taxPdf.decoded.includes('Prabhat Kumar') && !taxPdf.decoded.includes('Nishant Verma'), 'Tax Invoice must NOT show Employee Ownership');
+  assert.ok(!taxPdf.decoded.includes('CGTMSE, SIDBI') && !taxPdf.decoded.includes('OWNERSHIP'), 'Tax Invoice must NOT show Schemes / Ownership');
+});
+
+test('TAX-SYNC-01: Tax Invoice created before or alongside Term 1 Verification Queue approval reflects Term 1 Paid & Term 2 Pending', async () => {
+  const cRes = await request(app)
+    .post('/api/v1/clients')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      clientName: 'Barakah Verify Client',
+      contactPerson: 'Abdul Jaleel',
+      mobile: '9448389999',
+      gstin: '29AABCT1234F1Z5',
+      state: 'Karnataka',
+    });
+  assert.equal(cRes.status, 201);
+  const cId = cRes.body.data._id;
+
+  const appRes = await request(app)
+    .post('/api/v1/applications')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      clientId: cId,
+      services: [{ serviceId: serviceDoc?._id, serviceName: 'SIDBI', quantity: 1, unitPrice: 25000, gstPercent: 18 }],
+      agreedAmount: 29500,
+      gstMode: 'inclusive',
+      gstPercent: 18,
+      paymentTerms: [
+        { termLabel: 'Term 1', amount: 11800, serviceId: serviceDoc?._id },
+        { termLabel: 'Term 2', amount: 17700, serviceId: serviceDoc?._id },
+      ],
+    });
+  assert.equal(appRes.status, 201);
+  const appId = appRes.body.data._id;
+  const piId = appRes.body.data.proformaInvoice._id;
+
+  // Convert Proforma -> Tax Invoice FIRST while unpaid (0 paid)
+  const taxRes = await request(app)
+    .post(`/api/v1/invoices/${piId}/convert-to-tax`)
+    .set('Authorization', `Bearer ${superAdminToken}`);
+  assert.equal(taxRes.status, 201);
+  const taxId = taxRes.body.data._id;
+
+  // Exec submits Verification Proof for Term 1 (11,800) referencing Application
+  const proofRes = await request(app)
+    .post('/api/v1/verification-queue')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      applicationId: appId,
+      clientId: cId,
+      amount: 11800,
+      paymentMode: 'UPI',
+      transactionReference: 'UTR-TERM1-CLEAR',
+      screenshotUrl: 'https://example.com/receipt.png',
+    });
+  assert.equal(proofRes.status, 201);
+
+  // Admin approves Term 1 payment
+  const approveRes = await request(app)
+    .patch(`/api/v1/verification-queue/${proofRes.body.data._id}/review`)
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .send({ status: 'Approved', adminRemarks: 'Term 1 cleared in bank' });
+  assert.equal(approveRes.status, 200);
+
+  // List invoices and verify Tax Invoice immediately shows 11,800 paid, 17,700 due, Term 1 Paid, Term 2 Pending
+  const listRes = await request(app)
+    .get('/api/v1/invoices')
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .query({ clientId: cId });
+  assert.equal(listRes.status, 200);
+  const taxInv = listRes.body.data.find((i) => String(i._id) === String(taxId));
+  assert.ok(taxInv, 'Converted Tax Invoice must be listed');
+  assert.equal(taxInv.paidAmount, 11800, 'Tax Invoice must show Term 1 paid (11,800)');
+  assert.equal(taxInv.remainingAmount, 17700, 'Tax Invoice balance due must be 17,700 (not 29,500)');
+  assert.equal(taxInv.status, 'Partially Paid');
+  assert.equal(taxInv.paymentTerms[0].status, 'Paid', 'Term 1 must be marked Paid');
+  assert.equal(taxInv.paymentTerms[1].status, 'Pending', 'Term 2 must remain Pending with 17,700');
 });
 
 test('PAY-NEW-01 & EMP-OPT-01: Sales Executive can add a new client inline for payment link & fetch safe employee options', async () => {

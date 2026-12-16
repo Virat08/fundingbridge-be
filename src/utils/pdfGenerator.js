@@ -172,12 +172,8 @@ function generateInvoicePdfBuffer(invoice, client, companyProfile = {}, invoiceT
     const addrLine =
       companyProfile.address ||
       'Khasra No. 474, Major Asharam Tyagi Marg, Saddiq Nagar, Ghaziabad, Uttar Pradesh - 201001';
-    const contactStr =
-      companyProfile.phone || companyProfile.email
-        ? `\nPhone: ${companyProfile.phone || '+91 85100 53500'}  |  Email: ${companyProfile.email || 'info@fundingbridge.co.in'}`
-        : '';
     const taxHeaderIds = isTaxInvoice && companyProfile.gstin ? `\nGSTIN: ${companyProfile.gstin}` : '';
-    const addrFullText = `${addrLine}${contactStr}${taxHeaderIds}`;
+    const addrFullText = `${addrLine}${taxHeaderIds}`;
 
     doc.font('Helvetica').fontSize(7.8);
     const addrH = doc.heightOfString(addrFullText, { width: headerLeftW, lineGap: 1.4 });
@@ -218,81 +214,32 @@ function generateInvoicePdfBuffer(invoice, client, companyProfile = {}, invoiceT
       { width: 125, align: 'right', lineBreak: false }
     );
 
-    // 4. BILLING TO + IDENTIFICATION & EMPLOYEE OWNERSHIP
-    y += 32;
-    const colGap = 14;
-    const leftColW = 310;
-    const rightColX = left + leftColW + colGap;
-    const rightColW = contentWidth - leftColW - colGap;
-
+    // 4. Clean BILLING TO (Client/Business Name, Represented by, GSTIN only — no address/Aadhaar/PAN/ownership/schemes)
+    y += 34;
     const billingName = (invoice.clientName || client?.clientName || '').toUpperCase();
-    const contactPerson = invoice.clientContactPerson || client?.contactPerson || '';
-    const addrObj = client?.address || {};
-    const billingAddrStr =
-      invoice.clientBillingAddress ||
-      [addrObj.line1, addrObj.line2, addrObj.city].filter(Boolean).join(', ');
-    const stateStr = invoice.clientState || addrObj.state || '';
-    const pinStr = invoice.clientPincode || addrObj.pincode || '';
-    const addrFullLine = [billingAddrStr, stateStr, pinStr ? `PIN: ${pinStr}` : ''].filter(Boolean).join(', ');
-
-    const aadhaarVal = invoice.clientAadhaar || client?.aadhaarNumber || client?.businessDetails?.aadhaar || '';
-    const panVal = invoice.clientPan || client?.businessDetails?.pan || '';
-    const gstinVal = invoice.clientGstin || client?.gstin || '';
+    const contactPerson = (invoice.clientContactPerson || client?.contactPerson || '').toUpperCase();
+    const gstinVal = (invoice.clientGstin || client?.gstin || '').toUpperCase();
 
     doc.fillColor(TEAL).font('Helvetica-Bold').fontSize(8.5).text('BILLING TO', left, y);
-    doc.fillColor(TEAL).font('Helvetica-Bold').fontSize(8.5).text('OWNERSHIP & STATUS', rightColX, y);
-    y += 12;
+    y += 13;
 
-    doc.fillColor(DARK_TEXT).font('Helvetica-Bold').fontSize(8.8).text(billingName, left, y, { width: leftColW });
-    let leftY = y + doc.heightOfString(billingName, { width: leftColW }) + 2;
+    doc.fillColor(DARK_TEXT).font('Helvetica-Bold').fontSize(9).text(billingName, left, y, { width: contentWidth });
+    y += doc.heightOfString(billingName, { width: contentWidth }) + 2;
 
     const billSubLines = [
       contactPerson ? `Represented by: ${contactPerson}` : '',
-      addrFullLine,
-      client?.mobile ? `Mobile: ${client.mobile}` : '',
-      [
-        aadhaarVal ? `Aadhaar: ${aadhaarVal}` : '',
-        panVal ? `PAN: ${panVal}` : '',
-        gstinVal ? `GSTIN: ${gstinVal}` : '',
-      ]
-        .filter(Boolean)
-        .join('  |  ') || 'GSTIN / PAN / Aadhaar: Not Provided',
+      gstinVal ? `GSTIN: ${gstinVal}` : '',
     ].filter(Boolean);
 
-    doc.font('Helvetica').fontSize(7.8).fillColor(DARK_TEXT);
-    const billSubStr = billSubLines.join('\n');
-    const billSubH = doc.heightOfString(billSubStr, { width: leftColW, lineGap: 1.5 });
-    doc.text(billSubStr, left, leftY, { width: leftColW, lineGap: 1.5 });
-    leftY += billSubH;
+    if (billSubLines.length > 0) {
+      doc.font('Helvetica').fontSize(8).fillColor(DARK_TEXT);
+      const billSubStr = billSubLines.join('\n');
+      const billSubH = doc.heightOfString(billSubStr, { width: contentWidth, lineGap: 1.5 });
+      doc.text(billSubStr, left, y, { width: contentWidth, lineGap: 1.5 });
+      y += billSubH;
+    }
 
-    const ownerDisplay =
-      invoice.clientOwnerName ||
-      (invoice.assignedTo?.fullName
-        ? `${invoice.assignedTo.fullName}${invoice.assignedTo.employeeId ? ` (${invoice.assignedTo.employeeId})` : ''}`
-        : client?.assignedTo?.fullName || '—');
-    const closedByDisplay =
-      invoice.closedByName ||
-      (invoice.closedBy?.fullName
-        ? `${invoice.closedBy.fullName}${invoice.closedBy.employeeId ? ` (${invoice.closedBy.employeeId})` : ''}`
-        : ownerDisplay);
-    const schemesDisplay =
-      (Array.isArray(invoice.schemes) && invoice.schemes.length > 0
-        ? invoice.schemes.join(', ')
-        : invoice.schemeName) || '';
-
-    const rightLines = [
-      `Status: ${(invoice.status || 'Issued').toUpperCase()}`,
-      `Client Owner: ${ownerDisplay}`,
-      `Closed By: ${closedByDisplay}`,
-      schemesDisplay ? `Schemes: ${schemesDisplay}` : '',
-    ].filter(Boolean);
-
-    doc.font('Helvetica').fontSize(7.8).fillColor(DARK_TEXT);
-    const rightStr = rightLines.join('\n');
-    const rightH = doc.heightOfString(rightStr, { width: rightColW, lineGap: 1.8 });
-    doc.text(rightStr, rightColX, y, { width: rightColW, lineGap: 1.8 });
-
-    y = Math.max(leftY, y + rightH) + 10;
+    y += 12;
 
     // 5. CONSULTANCY & PROFESSIONAL SERVICE CHARGES Table
     doc.fillColor(TEAL).font('Helvetica-Bold').fontSize(8.5).text('CONSULTANCY & PROFESSIONAL SERVICE CHARGES', left, y);
@@ -385,14 +332,19 @@ function generateInvoicePdfBuffer(invoice, client, companyProfile = {}, invoiceT
       const balGst = Math.max(0, round2(balIncl - balExcl));
 
       breakdownRows.push({
-        label: paidIncl > 0 ? 'Token / Initial Payment (Excl. GST)' : 'Token Amount Payable Now',
+        label: paidIncl > 0 ? 'Initial Payment Received (Term 1)' : 'Token Amount Payable Now',
         val: tokenExcl,
         bold: false,
         shaded: false,
       });
-      breakdownRows.push({ label: `GST on Token Amount @ ${avgGstPct}%`, val: tokenGst, bold: false, shaded: false });
       breakdownRows.push({
-        label: paidIncl > 0 ? 'TOTAL INITIAL PAYMENT RECEIVED (TERM 1)' : 'TOTAL TOKEN AMOUNT PAYABLE NOW',
+        label: paidIncl > 0 ? `GST on Initial Payment @ ${avgGstPct}%` : `GST on Token Amount @ ${avgGstPct}%`,
+        val: tokenGst,
+        bold: false,
+        shaded: false,
+      });
+      breakdownRows.push({
+        label: paidIncl > 0 ? 'TOTAL AMOUNT PAID (TERM 1)' : 'TOTAL TOKEN AMOUNT PAYABLE NOW',
         val: tokenIncl,
         bold: true,
         shaded: true,
@@ -401,7 +353,7 @@ function generateInvoicePdfBuffer(invoice, client, companyProfile = {}, invoiceT
       breakdownRows.push({ label: 'Balance Consultancy Fee', val: balExcl, bold: false, shaded: false });
       breakdownRows.push({ label: `GST on Balance @ ${avgGstPct}%`, val: balGst, bold: false, shaded: false });
       breakdownRows.push({
-        label: 'Balance Payable (Term 2)',
+        label: isTaxInvoice || paidIncl > 0 ? 'Balance Payable (Term 2)' : 'Balance Payable',
         val: balIncl,
         bold: true,
         shaded: true,
@@ -426,21 +378,7 @@ function generateInvoicePdfBuffer(invoice, client, companyProfile = {}, invoiceT
       y += rowH;
     });
 
-    if (termsArr.length >= 2) {
-      y += 5;
-      const summaryTerms = termsArr
-        .map((t, idx) => `${t.termLabel || `Term ${idx + 1}`}: ${formatINR(t.amount)} [${t.status || 'Pending'}]`)
-        .join('  |  ');
-      doc.font('Helvetica').fontSize(7.2).fillColor(MUTED).text(
-        `Payment Schedule: ${summaryTerms}`,
-        left,
-        y,
-        { width: contentWidth }
-      );
-      y += doc.heightOfString(`Payment Schedule: ${summaryTerms}`, { width: contentWidth }) + 4;
-    } else {
-      y += 8;
-    }
+    y += 10;
 
     // 6. SCOPE OF SERVICES
     doc.fillColor(TEAL).font('Helvetica-Bold').fontSize(8.5).text('SCOPE OF SERVICES', left, y);

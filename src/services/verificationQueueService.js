@@ -145,10 +145,29 @@ async function reviewVerificationProof(id, { status, adminRemarks = '' }, user) 
     pDoc.reviewedAt = new Date();
 
     if (status === 'Approved') {
-      // Ensure an Invoice exists or link to existing invoice
+      // Ensure an Invoice exists or link to active non-superseded invoice (prefer Tax Invoice over superseded Proforma)
       let invoice = pDoc.invoice ? await Invoice.findById(pDoc.invoice).session(session) : null;
+      if (invoice && invoice.supersededByTaxInvoice && invoice.convertedToTaxInvoice) {
+        const taxInv = await Invoice.findById(invoice.convertedToTaxInvoice).session(session);
+        if (taxInv && taxInv.status !== 'Cancelled') {
+          invoice = taxInv;
+          pDoc.invoice = taxInv._id;
+        }
+      }
       if (!invoice && app) {
-        invoice = await Invoice.findOne({ application: app._id, status: { $ne: 'Cancelled' } }).session(session);
+        invoice = await Invoice.findOne({
+          application: app._id,
+          status: { $ne: 'Cancelled' },
+          supersededByTaxInvoice: { $ne: true },
+        })
+          .sort({ createdAt: -1 })
+          .session(session);
+        if (!invoice) {
+          invoice = await Invoice.findOne({ application: app._id, status: { $ne: 'Cancelled' } })
+            .sort({ createdAt: -1 })
+            .session(session);
+        }
+        if (invoice) pDoc.invoice = invoice._id;
       }
       if (!invoice && client) {
         const gstPercent = svc?.gstPercent ?? 18;

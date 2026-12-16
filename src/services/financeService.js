@@ -343,14 +343,26 @@ async function convertProformaToTaxInvoice(proformaId, user) {
 
   const existingTax = await Invoice.findOne({ parentProformaInvoice: proforma._id, invoiceType: 'Tax Invoice' }).lean();
   if (existingTax) {
-    if (!proforma.supersededByTaxInvoice) {
+    await withOptionalTransaction(async (session) => {
+      await Payment.updateMany(
+        { invoice: proforma._id },
+        { $set: { invoice: existingTax._id, invoiceNumber: existingTax.invoiceNumber } }
+      ).session(session);
+      await VerificationProof.updateMany(
+        { invoice: proforma._id },
+        { $set: { invoice: existingTax._id } }
+      ).session(session);
+      await PaymentRequest.updateMany(
+        { invoice: proforma._id },
+        { $set: { invoice: existingTax._id } }
+      ).session(session);
       await Invoice.updateOne(
         { _id: proforma._id },
         { $set: { supersededByTaxInvoice: true, convertedToTaxInvoice: existingTax._id, remainingAmount: 0 } }
-      );
-      await syncClientFinancials(proforma.client);
-    }
-    return existingTax;
+      ).session(session);
+      await recalculateInvoiceAndClient(existingTax._id, session);
+    });
+    return Invoice.findById(existingTax._id).lean();
   }
 
   const taxInv = await createInvoice(
@@ -471,6 +483,18 @@ async function recalculateInvoiceAndClient(invoiceId, session = null) {
   const invoice = await Invoice.findById(invoiceId).session(session);
   if (!invoice) throw new AppError('Invoice not found', 404, 'INVOICE_NOT_FOUND');
 
+  // If this is a Tax Invoice converted from a Proforma, ensure any payments still linked to the Proforma are migrated onto this Tax Invoice
+  if (invoice.invoiceType === 'Tax Invoice' && invoice.parentProformaInvoice) {
+    await Payment.updateMany(
+      { invoice: invoice.parentProformaInvoice },
+      { $set: { invoice: invoice._id, invoiceNumber: invoice.invoiceNumber } }
+    ).session(session);
+    await Invoice.updateOne(
+      { _id: invoice.parentProformaInvoice },
+      { $set: { supersededByTaxInvoice: true, convertedToTaxInvoice: invoice._id, remainingAmount: 0 } }
+    ).session(session);
+  }
+
   const verifiedPayments = await Payment.find({
     invoice: invoice._id,
     verificationStatus: 'verified',
@@ -555,8 +579,12 @@ async function recalculateInvoiceAndClient(invoiceId, session = null) {
 }
 
 async function recordPayment(data, user) {
-  const invoice = await Invoice.findById(data.invoiceId);
+  let invoice = await Invoice.findById(data.invoiceId);
   if (!invoice) throw new AppError('Invoice not found', 404, 'INVOICE_NOT_FOUND');
+  if (invoice.supersededByTaxInvoice && invoice.convertedToTaxInvoice) {
+    const activeTax = await Invoice.findById(invoice.convertedToTaxInvoice);
+    if (activeTax && activeTax.status !== 'Cancelled') invoice = activeTax;
+  }
   await assertRecordAccess(user, invoice.assignedTo);
 
   const amountReceived = round2(data.amountReceived);
@@ -689,7 +717,15 @@ async function verifyPayment(paymentId, { action = 'verify', verificationNotes =
       return p;
     }
 
-    const invoice = await Invoice.findById(p.invoice).session(session);
+    let invoice = await Invoice.findById(p.invoice).session(session);
+    if (invoice && invoice.supersededByTaxInvoice && invoice.convertedToTaxInvoice) {
+      const activeTax = await Invoice.findById(invoice.convertedToTaxInvoice).session(session);
+      if (activeTax && activeTax.status !== 'Cancelled') {
+        invoice = activeTax;
+        p.invoice = activeTax._id;
+        p.invoiceNumber = activeTax.invoiceNumber;
+      }
+    }
     if (p.amountReceived > invoice.remainingAmount + 0.01) {
       throw new AppError('Cannot verify: payment exceeds current remaining invoice balance', 400, 'EXCEEDS_BALANCE');
     }
@@ -704,7 +740,7 @@ async function verifyPayment(paymentId, { action = 'verify', verificationNotes =
     p.paymentStatus = newRem === 0 ? 'Paid' : 'Partially Paid';
     await p.save({ session });
 
-    const updatedInv = await recalculateInvoiceAndClient(p.invoice, session);
+    const updatedInv = await recalculateInvoiceAndClient(invoice._id, session);
     await calculateCommissionForPayment(p, session);
     const linkedApp = invoice.application
       ? await Application.findById(invoice.application).session(session)
@@ -780,12 +816,59 @@ async function listInvoices(queryParams, user) {
     childTaxes.map((t) => [String(t.parentProformaInvoice), t])
   );
 
+  // Sum verified payments per invoice & parent Proforma so converted Tax Invoices always reflect cleared payments
+  const lookupIds = [];
+  for (const inv of items) {
+    lookupIds.push(inv._id);
+    if (inv.parentProformaInvoice) lookupIds.push(inv.parentProformaInvoice);
+  }
+  const verifiedSums = lookupIds.length
+    ? await Payment.aggregate([
+        {
+          $match: {
+            invoice: { $in: lookupIds },
+            verificationStatus: 'verified',
+            paymentStatus: { $ne: 'Refunded' },
+          },
+        },
+        { $group: { _id: '$invoice', paid: { $sum: '$amountReceived' } } },
+      ])
+    : [];
+  const verifiedByInvoice = new Map(verifiedSums.map((r) => [String(r._id), round2(r.paid)]));
+
   // Hydrate display fallbacks for older records + sync Term 2 when partially paid
-  return items.map((inv) => {
+  const enriched = [];
+  for (const inv of items) {
     const c = inv.client || {};
     const appDoc = inv.application || {};
     const linkedTax = taxByProformaId.get(String(inv._id)) || null;
     const isSuperseded = Boolean(inv.supersededByTaxInvoice || linkedTax);
+
+    let effectivePaid = round2(inv.paidAmount || 0);
+    let effectiveRemaining = round2(inv.remainingAmount ?? inv.totalAmount);
+    let effectiveStatus = inv.status;
+
+    if (inv.invoiceType === 'Tax Invoice') {
+      const ownVerified = verifiedByInvoice.get(String(inv._id)) || 0;
+      const parentVerified = inv.parentProformaInvoice ? verifiedByInvoice.get(String(inv.parentProformaInvoice)) || 0 : 0;
+      const reconciledVerified = round2(ownVerified + parentVerified);
+      if (parentVerified > 0 || (reconciledVerified > 0 && Math.abs(reconciledVerified - effectivePaid) > 0.01)) {
+        const healed = await recalculateInvoiceAndClient(inv._id);
+        effectivePaid = healed.paidAmount;
+        effectiveRemaining = healed.remainingAmount;
+        effectiveStatus = healed.status;
+      } else if (reconciledVerified > effectivePaid) {
+        effectivePaid = reconciledVerified;
+        effectiveRemaining = Math.max(0, round2(inv.totalAmount - effectivePaid));
+        effectiveStatus =
+          effectivePaid >= inv.totalAmount && inv.totalAmount > 0
+            ? 'Paid'
+            : effectivePaid > 0
+              ? 'Partially Paid'
+              : inv.status;
+      }
+    }
+
     const clientPan = inv.clientPan || appDoc.identification?.pan || c.businessDetails?.pan || '';
     const clientAadhaar = inv.clientAadhaar || appDoc.identification?.aadhaar || c.aadhaarNumber || c.businessDetails?.aadhaar || '';
     const clientGstin = inv.clientGstin || appDoc.identification?.gstin || c.gstin || '';
@@ -798,11 +881,15 @@ async function listInvoices(queryParams, user) {
     const shareGivenPercent = inv.shareGivenPercent ?? appDoc.shareGivenPercent ?? 0;
     const sharedGiven = inv.sharedGiven ?? appDoc.sharedGiven ?? 0;
     const terms =
-      inv.paidAmount > 0 && inv.remainingAmount > 0 && (!inv.paymentTerms || inv.paymentTerms.length <= 1)
-        ? syncTermsWithPaidAmount(inv.paymentTerms, inv.totalAmount, inv.paidAmount, inv.dueDate)
+      effectivePaid > 0
+        ? syncTermsWithPaidAmount(inv.paymentTerms || [], inv.totalAmount, effectivePaid, inv.dueDate)
         : inv.paymentTerms;
-    return {
+
+    enriched.push({
       ...inv,
+      paidAmount: effectivePaid,
+      remainingAmount: isSuperseded ? 0 : effectiveRemaining,
+      status: effectiveStatus,
       supersededByTaxInvoice: isSuperseded,
       convertedToTaxInvoice: inv.convertedToTaxInvoice || linkedTax?._id || null,
       convertedTaxInvoiceNumber: linkedTax?.invoiceNumber || '',
@@ -815,20 +902,44 @@ async function listInvoices(queryParams, user) {
       closedByName,
       paymentTerms: terms,
       partPaymentTypeText:
-        terms && terms.length > 1 && inv.paidAmount > 0
+        terms && terms.length > 0 && (effectivePaid > 0 || !inv.partPaymentTypeText)
           ? formatPartTermsText(terms, inv.totalAmount)
           : inv.partPaymentTypeText,
-    };
-  });
+    });
+  }
+  return enriched;
 }
 
 async function getInvoicePdf(id, user) {
-  const invoice = await Invoice.findById(id)
+  let invoice = await Invoice.findById(id)
     .populate('assignedTo', 'fullName employeeId')
     .populate('closedBy', 'fullName employeeId')
     .lean();
   if (!invoice) throw new AppError('Invoice not found', 404, 'NOT_FOUND');
   await assertRecordAccess(user, invoice.assignedTo?._id || invoice.assignedTo);
+
+  // Reconcile Tax Invoice verified payments (including any still linked to parent Proforma) before rendering PDF
+  if (invoice.invoiceType === 'Tax Invoice') {
+    const idList = [invoice._id, invoice.parentProformaInvoice].filter(Boolean);
+    const verifiedPays = await Payment.find({
+      invoice: { $in: idList },
+      verificationStatus: 'verified',
+      paymentStatus: { $ne: 'Refunded' },
+    })
+      .select('amountReceived invoice')
+      .lean();
+    const verifiedSum = round2(verifiedPays.reduce((s, p) => s + p.amountReceived, 0));
+    if (
+      verifiedPays.some((p) => String(p.invoice) !== String(invoice._id)) ||
+      Math.abs(verifiedSum - Number(invoice.paidAmount || 0)) > 0.01
+    ) {
+      await recalculateInvoiceAndClient(invoice._id);
+      invoice = await Invoice.findById(id)
+        .populate('assignedTo', 'fullName employeeId')
+        .populate('closedBy', 'fullName employeeId')
+        .lean();
+    }
+  }
 
   const [client, settings, application] = await Promise.all([
     Client.findById(invoice.client)
