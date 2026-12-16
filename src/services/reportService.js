@@ -8,6 +8,7 @@ const Commission = require('../models/Commission');
 const Attendance = require('../models/Attendance');
 const { AppError } = require('../middleware/errorHandler');
 const { buildOwnershipScope } = require('../middleware/rbac');
+const { getSupersededProformaIds } = require('./financeService');
 const { getDateRange, formatIST } = require('../utils/dateUtils');
 const { generateReportPdfBuffer } = require('../utils/pdfGenerator');
 const { ROLES } = require('../config/roles');
@@ -218,10 +219,14 @@ async function generateReport(reportType, queryParams, user) {
     }
 
     case 'outstanding_payments': {
+      const invScope = await buildOwnershipScope(user, 'assignedTo');
+      const supersededIds = await getSupersededProformaIds(invScope);
       const invoices = await Invoice.find({
-        ...(await buildOwnershipScope(user, 'assignedTo')),
+        ...invScope,
         remainingAmount: { $gt: 0 },
         status: { $nin: ['Cancelled', 'Refunded'] },
+        supersededByTaxInvoice: { $ne: true },
+        ...(supersededIds.length > 0 ? { _id: { $nin: supersededIds } } : {}),
       })
         .populate('assignedTo', 'fullName')
         .sort({ dueDate: 1 })

@@ -1,6 +1,8 @@
 const mongoose = require('mongoose');
 const Invoice = require('../models/Invoice');
 const Payment = require('../models/Payment');
+const VerificationProof = require('../models/VerificationProof');
+const PaymentRequest = require('../models/PaymentRequest');
 const Client = require('../models/Client');
 const Service = require('../models/Service');
 const Setting = require('../models/Setting');
@@ -220,6 +222,14 @@ async function createInvoice(data, user) {
           ? 'Partially Paid'
           : 'Issued';
 
+  const shareGivenPercent = Math.min(Math.max(Number(data.shareGivenPercent || 0), 0), 100);
+  const sharedGiven =
+    data.sharedGiven !== undefined && data.sharedGiven !== ''
+      ? round2(data.sharedGiven)
+      : shareGivenPercent > 0
+        ? round2((subtotal * shareGivenPercent) / 100)
+        : 0;
+
   const invoice = await withOptionalTransaction(async (session) => {
     const [inv] = await Invoice.create(
       [
@@ -241,6 +251,8 @@ async function createInvoice(data, user) {
           closedBy: closedById,
           clientOwnerName,
           closedByName,
+          shareGivenPercent,
+          sharedGiven,
           schemes: schemesArr,
           schemeName: schemeNameStr,
           items: computedItems,
@@ -309,6 +321,19 @@ async function createInvoice(data, user) {
   return invoice;
 }
 
+async function getSupersededProformaIds(matchFilter = {}, session = null) {
+  const childTaxes = await Invoice.find({
+    ...matchFilter,
+    parentProformaInvoice: { $ne: null },
+    invoiceType: 'Tax Invoice',
+    status: { $nin: ['Cancelled', 'Refunded'] },
+  })
+    .select('parentProformaInvoice')
+    .session(session)
+    .lean();
+  return childTaxes.map((t) => t.parentProformaInvoice).filter(Boolean);
+}
+
 async function convertProformaToTaxInvoice(proformaId, user) {
   if (![ROLES.SUPER_ADMIN, ROLES.ADMIN].includes(user.role)) {
     throw new AppError('Only authorized Admin or Super Admin can issue final Tax Invoices', 403, 'FORBIDDEN');
@@ -317,14 +342,25 @@ async function convertProformaToTaxInvoice(proformaId, user) {
   if (!proforma) throw new AppError('Proforma invoice not found', 404, 'NOT_FOUND');
 
   const existingTax = await Invoice.findOne({ parentProformaInvoice: proforma._id, invoiceType: 'Tax Invoice' }).lean();
-  if (existingTax) return existingTax;
+  if (existingTax) {
+    if (!proforma.supersededByTaxInvoice) {
+      await Invoice.updateOne(
+        { _id: proforma._id },
+        { $set: { supersededByTaxInvoice: true, convertedToTaxInvoice: existingTax._id, remainingAmount: 0 } }
+      );
+      await syncClientFinancials(proforma.client);
+    }
+    return existingTax;
+  }
 
-  return createInvoice(
+  const taxInv = await createInvoice(
     {
       clientId: proforma.client,
       applicationId: proforma.application,
       assignedTo: proforma.assignedTo,
       closedBy: proforma.closedBy,
+      shareGivenPercent: proforma.shareGivenPercent || 0,
+      sharedGiven: proforma.sharedGiven || 0,
       schemes: proforma.schemes,
       schemeName: proforma.schemeName,
       clientPan: proforma.clientPan,
@@ -344,11 +380,43 @@ async function convertProformaToTaxInvoice(proformaId, user) {
         gstPercent: i.gstPercent,
       })),
       termsAndConditions:
-        '1. Final Tax Invoice issued against verified consultation & service engagement.\n2. Subject to Ghaziabad, Uttar Pradesh jurisdiction.',
+        '1. Final Tax Invoice issued against verified consultation & service engagement.\n2. All taxes and charges are as per applicable GST regulations.\n3. Subject to Ghaziabad / Noida, Uttar Pradesh jurisdiction.',
       notes: `Generated from Proforma Invoice ${proforma.invoiceNumber}`,
     },
     user
   );
+
+  // Move any payments, payment proofs, and payment requests from the Proforma Invoice onto the Tax Invoice
+  // and mark the Proforma as superseded so deal value / paid / outstanding are NEVER double-counted!
+  await withOptionalTransaction(async (session) => {
+    await Payment.updateMany(
+      { invoice: proforma._id },
+      { $set: { invoice: taxInv._id, invoiceNumber: taxInv.invoiceNumber } }
+    ).session(session);
+    await VerificationProof.updateMany(
+      { invoice: proforma._id },
+      { $set: { invoice: taxInv._id } }
+    ).session(session);
+    await PaymentRequest.updateMany(
+      { invoice: proforma._id },
+      { $set: { invoice: taxInv._id } }
+    ).session(session);
+
+    await Invoice.updateOne(
+      { _id: proforma._id },
+      {
+        $set: {
+          supersededByTaxInvoice: true,
+          convertedToTaxInvoice: taxInv._id,
+          remainingAmount: 0,
+        },
+      }
+    ).session(session);
+
+    await recalculateInvoiceAndClient(taxInv._id, session);
+  });
+
+  return Invoice.findById(taxInv._id).lean();
 }
 
 async function emailInvoicePdf(invoiceId, recipientEmail, user) {
@@ -378,24 +446,25 @@ async function emailInvoicePdf(invoiceId, recipientEmail, user) {
 }
 
 async function syncClientFinancials(clientId, session = null) {
+  const supersededIds = await getSupersededProformaIds({ client: clientId }, session);
   const invoices = await Invoice.find({
     client: clientId,
     status: { $nin: ['Cancelled', 'Refunded'] },
+    supersededByTaxInvoice: { $ne: true },
+    ...(supersededIds.length > 0 ? { _id: { $nin: supersededIds } } : {}),
   })
     .session(session)
     .lean();
 
-  if (invoices.length > 0) {
-    const totalAgreedFees = round2(invoices.reduce((s, i) => s + i.totalAmount, 0));
-    const totalAmountPaid = round2(invoices.reduce((s, i) => s + i.paidAmount, 0));
-    const outstandingAmount = Math.max(0, round2(totalAgreedFees - totalAmountPaid));
+  const totalAgreedFees = round2(invoices.reduce((s, i) => s + i.totalAmount, 0));
+  const totalAmountPaid = round2(invoices.reduce((s, i) => s + i.paidAmount, 0));
+  const outstandingAmount = Math.max(0, round2(totalAgreedFees - totalAmountPaid));
 
-    await Client.findByIdAndUpdate(
-      clientId,
-      { totalAgreedFees, totalAmountPaid, outstandingAmount },
-      { session }
-    );
-  }
+  await Client.findByIdAndUpdate(
+    clientId,
+    { totalAgreedFees, totalAmountPaid, outstandingAmount },
+    { session }
+  );
 }
 
 async function recalculateInvoiceAndClient(invoiceId, session = null) {
@@ -689,18 +758,34 @@ async function listInvoices(queryParams, user) {
     filter.$or = [{ invoiceNumber: rx }, { clientName: rx }];
   }
 
-  const items = await Invoice.find(filter)
-    .populate('client', 'clientId clientName mobile email gstin aadhaarNumber businessDetails closedBy')
-    .populate('assignedTo', 'fullName employeeId')
-    .populate('closedBy', 'fullName employeeId')
-    .populate('application', 'applicationId closeByEmployee identification schemeName schemes')
-    .sort({ issueDate: -1 })
-    .lean();
+  const [items, childTaxes] = await Promise.all([
+    Invoice.find(filter)
+      .populate('client', 'clientId clientName mobile email gstin aadhaarNumber businessDetails closedBy')
+      .populate('assignedTo', 'fullName employeeId')
+      .populate('closedBy', 'fullName employeeId')
+      .populate('application', 'applicationId closeByEmployee identification schemeName schemes shareGivenPercent sharedGiven')
+      .sort({ issueDate: -1 })
+      .lean(),
+    Invoice.find({
+      ...scope,
+      parentProformaInvoice: { $ne: null },
+      invoiceType: 'Tax Invoice',
+      status: { $nin: ['Cancelled', 'Refunded'] },
+    })
+      .select('_id invoiceNumber parentProformaInvoice')
+      .lean(),
+  ]);
+
+  const taxByProformaId = new Map(
+    childTaxes.map((t) => [String(t.parentProformaInvoice), t])
+  );
 
   // Hydrate display fallbacks for older records + sync Term 2 when partially paid
   return items.map((inv) => {
     const c = inv.client || {};
     const appDoc = inv.application || {};
+    const linkedTax = taxByProformaId.get(String(inv._id)) || null;
+    const isSuperseded = Boolean(inv.supersededByTaxInvoice || linkedTax);
     const clientPan = inv.clientPan || appDoc.identification?.pan || c.businessDetails?.pan || '';
     const clientAadhaar = inv.clientAadhaar || appDoc.identification?.aadhaar || c.aadhaarNumber || c.businessDetails?.aadhaar || '';
     const clientGstin = inv.clientGstin || appDoc.identification?.gstin || c.gstin || '';
@@ -710,12 +795,19 @@ async function listInvoices(queryParams, user) {
     const closedByName =
       inv.closedByName ||
       (inv.closedBy?.fullName ? `${inv.closedBy.fullName}${inv.closedBy.employeeId ? ` (${inv.closedBy.employeeId})` : ''}` : clientOwnerName);
+    const shareGivenPercent = inv.shareGivenPercent ?? appDoc.shareGivenPercent ?? 0;
+    const sharedGiven = inv.sharedGiven ?? appDoc.sharedGiven ?? 0;
     const terms =
       inv.paidAmount > 0 && inv.remainingAmount > 0 && (!inv.paymentTerms || inv.paymentTerms.length <= 1)
         ? syncTermsWithPaidAmount(inv.paymentTerms, inv.totalAmount, inv.paidAmount, inv.dueDate)
         : inv.paymentTerms;
     return {
       ...inv,
+      supersededByTaxInvoice: isSuperseded,
+      convertedToTaxInvoice: inv.convertedToTaxInvoice || linkedTax?._id || null,
+      convertedTaxInvoiceNumber: linkedTax?.invoiceNumber || '',
+      shareGivenPercent,
+      sharedGiven,
       clientPan,
       clientAadhaar,
       clientGstin,
@@ -849,4 +941,6 @@ module.exports = {
   listPayments,
   getPaymentById,
   recalculateInvoiceAndClient,
+  syncClientFinancials,
+  getSupersededProformaIds,
 };

@@ -2,12 +2,16 @@ const mongoose = require('mongoose');
 const ExcelJS = require('exceljs');
 const Application = require('../models/Application');
 const ApplicationActivity = require('../models/ApplicationActivity');
+const Invoice = require('../models/Invoice');
+const VerificationProof = require('../models/VerificationProof');
+const Payment = require('../models/Payment');
 const Client = require('../models/Client');
 const Service = require('../models/Service');
 const Setting = require('../models/Setting');
 const User = require('../models/User');
 const { AppError } = require('../middleware/errorHandler');
 const { assertRecordAccess, getTeamUserIds } = require('../middleware/rbac');
+const { withOptionalTransaction } = require('../config/db');
 const { nextDailySequenceId } = require('../utils/idGenerator');
 const { createNotification } = require('./notificationService');
 const financeService = require('./financeService');
@@ -33,6 +37,33 @@ async function createApplication(data, user) {
     serviceDoc = await Service.findById(data.serviceId).lean();
   }
 
+  // Support multiple services on one Application
+  const rawServicesInput = Array.isArray(data.services) ? data.services : [];
+  const normalizedServices = [];
+  for (const rs of rawServicesInput) {
+    const sid = rs?.serviceId || rs?.service || rs?._id || (typeof rs === 'string' ? rs : null);
+    let svcItem = null;
+    if (sid && mongoose.isValidObjectId(sid)) {
+      svcItem = await Service.findById(sid).lean();
+    }
+    const name = rs?.serviceName || rs?.name || svcItem?.name || '';
+    if (!name && !svcItem) continue;
+    if (!serviceDoc && svcItem) serviceDoc = svcItem;
+    const qty = Math.max(Number(rs?.quantity || 1), 1);
+    const unitPrice = Number(rs?.unitPrice ?? rs?.amount ?? (svcItem ? (svcItem.sellingPrice ?? svcItem.basePrice ?? 0) : 0));
+    const gstPct = Number(rs?.gstPercent ?? (svcItem?.gstPercent ?? defaultGst));
+    const ded = Number(rs?.serviceDeduction ?? (svcItem?.serviceDeduction ?? 0));
+    normalizedServices.push({
+      service: svcItem ? svcItem._id : null,
+      serviceName: name || 'Consultancy Service',
+      serviceColor: svcItem?.color || rs?.serviceColor || '#0F2547',
+      quantity: qty,
+      unitPrice,
+      gstPercent: gstPct,
+      serviceDeduction: ded,
+    });
+  }
+
   const rawTerms = Array.isArray(data.paymentTerms) ? data.paymentTerms : [];
   if (rawTerms.length > maxTerms) {
     throw new AppError(`Maximum ${maxTerms} payment terms allowed per Admin configuration`, 400, 'MAX_TERMS_EXCEEDED');
@@ -42,7 +73,7 @@ async function createApplication(data, user) {
   let sumExclGst = 0;
   let sumGst = 0;
   let sumInclGst = 0;
-  let totalServiceDeduction = 0;
+  let totalServiceDeduction = normalizedServices.reduce((s, x) => s + Number(x.serviceDeduction || 0), 0);
 
   for (let i = 0; i < rawTerms.length; i += 1) {
     const t = rawTerms[i];
@@ -70,7 +101,7 @@ async function createApplication(data, user) {
     sumExclGst = round2(sumExclGst + amtExcl);
     sumGst = round2(sumGst + gstAmt);
     sumInclGst = round2(sumInclGst + amtIncl);
-    if (termSvc && termSvc.serviceDeduction) {
+    if (normalizedServices.length === 0 && termSvc && termSvc.serviceDeduction) {
       totalServiceDeduction = round2(totalServiceDeduction + Number(termSvc.serviceDeduction));
     }
 
@@ -90,9 +121,16 @@ async function createApplication(data, user) {
     });
   }
 
-  const fallbackPrice = serviceDoc
-    ? (serviceDoc.sellingPrice ?? serviceDoc.basePrice ?? 0)
-    : 0;
+  const servicesFallbackTotalExcl = normalizedServices.reduce(
+    (s, x) => s + Number(x.unitPrice || 0) * Number(x.quantity || 1),
+    0
+  );
+  const fallbackPrice =
+    servicesFallbackTotalExcl > 0
+      ? servicesFallbackTotalExcl
+      : serviceDoc
+        ? (serviceDoc.sellingPrice ?? serviceDoc.basePrice ?? 0)
+        : 0;
 
   let agreedAmount = Number(data.agreedAmount || 0);
   if (!agreedAmount && sumInclGst > 0) agreedAmount = sumInclGst;
@@ -111,6 +149,9 @@ async function createApplication(data, user) {
   const applicationId = await nextDailySequenceId('application', 'APP', 4);
 
   const primaryServiceName =
+    (normalizedServices.length > 0
+      ? normalizedServices.map((s) => s.serviceName).join(', ')
+      : '') ||
     serviceDoc?.name ||
     normalizedTerms.find((t) => t.serviceName)?.serviceName ||
     data.serviceName ||
@@ -189,6 +230,14 @@ async function createApplication(data, user) {
   }
   if (clientDirty) await client.save();
 
+  const shareGivenPercent = Math.min(Math.max(Number(data.shareGivenPercent || 0), 0), 100);
+  const computedShareGiven =
+    data.sharedGiven !== undefined && data.sharedGiven !== ''
+      ? Number(data.sharedGiven || 0)
+      : shareGivenPercent > 0
+        ? round2((totalExclGst * shareGivenPercent) / 100)
+        : 0;
+
   const app = await Application.create({
     applicationId,
     client: client._id,
@@ -196,7 +245,8 @@ async function createApplication(data, user) {
     contactPerson: client.contactPerson || '',
     service: serviceDoc ? serviceDoc._id : null,
     serviceName: primaryServiceName,
-    serviceColor: serviceDoc?.color || normalizedTerms[0]?.serviceColor || '#0F2547',
+    serviceColor: serviceDoc?.color || normalizedServices[0]?.serviceColor || normalizedTerms[0]?.serviceColor || '#0F2547',
+    services: normalizedServices,
     schemeName: schemeNameStr,
     schemes: normalizedSchemes,
     applicationTitle: data.applicationTitle || `${primaryServiceName} - ${client.clientName}`,
@@ -220,7 +270,8 @@ async function createApplication(data, user) {
     serviceDeduction: Number(
       data.serviceDeduction ?? (totalServiceDeduction || serviceDoc?.serviceDeduction || 0)
     ),
-    sharedGiven: Number(data.sharedGiven || 0),
+    shareGivenPercent,
+    sharedGiven: computedShareGiven,
     closeByEmployee: closeById,
     assignedTo,
     teamMembers: Array.isArray(data.teamMembers) ? data.teamMembers : [],
@@ -247,12 +298,33 @@ async function createApplication(data, user) {
   // Automatically generate Proforma Invoice when agreedAmount > 0 and autoGenerateInvoice !== false
   let proformaInvoice = null;
   if (agreedAmount > 0 && data.autoGenerateInvoice !== false) {
+    const invoiceItems =
+      normalizedServices.length > 1
+        ? normalizedServices.map((s) => ({
+            serviceId: s.service,
+            description: s.serviceName,
+            quantity: s.quantity || 1,
+            unitPrice: round2(s.unitPrice),
+            gstPercent: s.gstPercent ?? defaultGst,
+          }))
+        : [
+            {
+              serviceId: serviceDoc?._id || normalizedServices[0]?.service || null,
+              description: schemeNameStr ? `${primaryServiceName} (${schemeNameStr})` : primaryServiceName,
+              quantity: 1,
+              unitPrice: totalExclGst,
+              gstPercent: defaultGst,
+            },
+          ];
+
     proformaInvoice = await financeService.createInvoice(
       {
         clientId: client._id,
         applicationId: app._id,
         assignedTo,
         closedBy: closeById,
+        shareGivenPercent,
+        sharedGiven: computedShareGiven,
         schemes: normalizedSchemes,
         schemeName: schemeNameStr,
         clientPan: ident.pan,
@@ -265,15 +337,7 @@ async function createApplication(data, user) {
           dueDate: t.dueDate,
           status: t.paymentStatus,
         })),
-        items: [
-          {
-            serviceId: serviceDoc?._id || null,
-            description: schemeNameStr ? `${primaryServiceName} (${schemeNameStr})` : primaryServiceName,
-            quantity: 1,
-            unitPrice: totalExclGst,
-            gstPercent: defaultGst,
-          },
-        ],
+        items: invoiceItems,
         notes: `Proforma Invoice for Application ${app.applicationId}`,
       },
       user
@@ -510,9 +574,13 @@ async function updateApplication(id, updates, user) {
     'portalReferenceNumber',
     'teamMembers',
     'closeByEmployee',
+    'shareGivenPercent',
   ];
   if (user.role !== ROLES.SALES_EXECUTIVE) {
     fields.push('assignedTo', 'agreedAmount', 'serviceDeduction', 'sharedGiven');
+  } else if (updates.shareGivenPercent !== undefined) {
+    const pct = Math.min(Math.max(Number(updates.shareGivenPercent || 0), 0), 100);
+    app.sharedGiven = round2((Number(app.totalExclGst || app.agreedAmount || 0) * pct) / 100);
   }
   if (Array.isArray(updates.schemes)) {
     app.schemes = updates.schemes.map((s) => String(s).trim()).filter(Boolean);
@@ -559,6 +627,41 @@ async function addApplicationRemark(id, { type = 'internal', text }, user) {
   return getApplicationById(app._id, user);
 }
 
+async function deleteApplication(id, user) {
+  if (user.role !== ROLES.SUPER_ADMIN) {
+    throw new AppError('Only Super Admin can delete applications', 403, 'FORBIDDEN');
+  }
+  if (!mongoose.isValidObjectId(id)) {
+    throw new AppError('Invalid application ID', 400, 'INVALID_ID');
+  }
+  const app = await Application.findById(id);
+  if (!app) throw new AppError('Application not found', 404, 'NOT_FOUND');
+
+  await withOptionalTransaction(async (session) => {
+    await ApplicationActivity.deleteMany({ application: app._id }).session(session);
+    await VerificationProof.deleteMany({ application: app._id, status: { $ne: 'Approved' } }).session(session);
+    await VerificationProof.updateMany({ application: app._id }, { $set: { application: null } }).session(session);
+
+    // Clean up unpaid invoices linked strictly to this deleted application; unlink paid ones for audit integrity
+    const linkedInvoices = await Invoice.find({ application: app._id }).session(session);
+    for (const inv of linkedInvoices) {
+      const hasVerifiedPay = (await Payment.countDocuments({ invoice: inv._id, verificationStatus: 'verified' }).session(session)) > 0;
+      if (!hasVerifiedPay && Number(inv.paidAmount || 0) === 0) {
+        await Invoice.deleteOne({ _id: inv._id }).session(session);
+      } else {
+        await Invoice.updateOne({ _id: inv._id }, { $set: { application: null } }).session(session);
+      }
+    }
+
+    await Application.deleteOne({ _id: app._id }).session(session);
+    if (app.client) {
+      await financeService.syncClientFinancials(app.client, session);
+    }
+  });
+
+  return { deletedId: id, applicationId: app.applicationId, clientName: app.clientName };
+}
+
 module.exports = {
   createApplication,
   listApplications,
@@ -567,4 +670,5 @@ module.exports = {
   updateApplicationStatus,
   updateApplication,
   addApplicationRemark,
+  deleteApplication,
 };

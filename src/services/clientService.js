@@ -335,12 +335,22 @@ async function getClientProfile(id, user) {
   if (!client) throw new AppError('Client not found', 404, 'NOT_FOUND');
   await assertRecordAccess(user, client.assignedTo?._id || client.assignedTo);
 
-  const [applications, payments, invoices, documents] = await Promise.all([
-    Application.find({ client: client._id }).populate('assignedTo', 'fullName employeeId').sort({ createdAt: -1 }).lean(),
+  const [applications, payments, rawInvoices, documents] = await Promise.all([
+    Application.find({ client: client._id }).populate('assignedTo', 'fullName employeeId').populate('closeByEmployee', 'fullName employeeId').sort({ createdAt: -1 }).lean(),
     Payment.find({ client: client._id }).populate('assignedTo', 'fullName employeeId').sort({ paymentDate: -1 }).lean(),
     Invoice.find({ client: client._id }).sort({ issueDate: -1 }).lean(),
     Document.find({ client: client._id, isDeleted: false }).populate('uploadedBy', 'fullName employeeId').sort({ createdAt: -1 }).lean(),
   ]);
+
+  const taxParentIds = new Set(
+    rawInvoices
+      .filter((i) => i.parentProformaInvoice && !['Cancelled', 'Refunded'].includes(i.status))
+      .map((i) => String(i.parentProformaInvoice))
+  );
+  const invoices = rawInvoices.map((inv) => ({
+    ...inv,
+    supersededByTaxInvoice: Boolean(inv.supersededByTaxInvoice || taxParentIds.has(String(inv._id))),
+  }));
 
   return { client, applications, payments, invoices, documents };
 }

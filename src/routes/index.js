@@ -127,6 +127,7 @@ router.get('/applications/:id', authorize(PERMISSIONS.APPLICATIONS_READ), appCtr
 router.patch('/applications/:id', authorize(PERMISSIONS.APPLICATIONS_UPDATE), appCtrl.update);
 router.patch('/applications/:id/status', authorize(PERMISSIONS.APPLICATIONS_UPDATE), appCtrl.updateStatus);
 router.post('/applications/:id/remarks', authorize(PERMISSIONS.APPLICATIONS_UPDATE), appCtrl.addRemark);
+router.delete('/applications/:id', requireRole(ROLES.SUPER_ADMIN), appCtrl.remove);
 
 // Verification Queue (Sales Exec submits; ONLY Admin/Super Admin approves)
 router.get('/verification-queue', authorize(PERMISSIONS.VERIFICATION_SUBMIT), vqCtrl.list);

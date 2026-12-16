@@ -54,3 +54,16 @@ exports.addRemark = asyncHandler(async (req, res) => {
   const data = await applicationService.addApplicationRemark(req.params.id, req.body, req.user);
   res.status(201).json({ success: true, data });
 });
+
+exports.remove = asyncHandler(async (req, res) => {
+  const result = await applicationService.deleteApplication(req.params.id, req.user);
+  await logAudit({
+    req,
+    action: 'DELETE_APPLICATION',
+    module: 'Applications',
+    targetType: 'Application',
+    targetId: req.params.id,
+    summary: `Super Admin deleted application ${result.applicationId} (${result.clientName})`,
+  });
+  res.json({ success: true, data: result });
+});

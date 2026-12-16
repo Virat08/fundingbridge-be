@@ -11,6 +11,7 @@ const AuditLog = require('../models/AuditLog');
 const Document = require('../models/Document');
 const { getDateRange, getISTDayBounds, toISTDateKey } = require('../utils/dateUtils');
 const { buildOwnershipScope, getTeamUserIds, hasCompanyWideScope } = require('../middleware/rbac');
+const { getSupersededProformaIds } = require('./financeService');
 const { ROLES } = require('../config/roles');
 
 async function getDashboardData(queryParams, user) {
@@ -24,6 +25,12 @@ async function getDashboardData(queryParams, user) {
   const followUpScope = await buildOwnershipScope(user, 'assignedTo');
   const paymentScope = await buildOwnershipScope(user, 'assignedTo');
   const invoiceScope = await buildOwnershipScope(user, 'assignedTo');
+  const supersededIds = await getSupersededProformaIds(invoiceScope);
+  const activeInvoiceFilter = {
+    ...invoiceScope,
+    supersededByTaxInvoice: { $ne: true },
+    ...(supersededIds.length > 0 ? { _id: { $nin: supersededIds } } : {}),
+  };
 
   const leadDateFilter = start && end ? { leadCreationDate: { $gte: start, $lte: end } } : {};
   const paymentDateFilter = start && end ? { paymentDate: { $gte: start, $lte: end } } : {};
@@ -97,7 +104,7 @@ async function getDashboardData(queryParams, user) {
       { $group: { _id: null, total: { $sum: '$amountReceived' } } },
     ]),
     Invoice.aggregate([
-      { $match: { ...invoiceScope, status: { $in: ['Pending', 'Partially Paid', 'Overdue'] } } },
+      { $match: { ...activeInvoiceFilter, status: { $in: ['Issued', 'Pending', 'Partially Paid', 'Overdue'] }, remainingAmount: { $gt: 0 } } },
       { $group: { _id: null, total: { $sum: '$remainingAmount' } } },
     ]),
 
@@ -236,7 +243,7 @@ async function getDashboardData(queryParams, user) {
       .limit(6)
       .lean(),
     Invoice.find({
-      ...invoiceScope,
+      ...activeInvoiceFilter,
       remainingAmount: { $gt: 0 },
       dueDate: { $lt: new Date() },
       status: { $nin: ['Paid', 'Cancelled', 'Refunded'] },
