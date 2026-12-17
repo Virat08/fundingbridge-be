@@ -6,11 +6,24 @@ const { AppError } = require('../middleware/errorHandler');
 const { ROLES, SUPER_ADMIN_ONLY_PERMISSIONS, SALES_EXEC_FORBIDDEN } = require('../config/roles');
 const { logAudit } = require('../middleware/audit');
 
+const DEFAULT_RAZORPAY_LINK = 'https://razorpay.me/@fundingbridgebusinesssolution';
+
+function withPaymentLinkDefault(settingsDoc) {
+  if (!settingsDoc) return settingsDoc;
+  return {
+    ...settingsDoc,
+    paymentSettings: {
+      ...(settingsDoc.paymentSettings || {}),
+      razorpayPaymentLink: settingsDoc.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_LINK,
+    },
+  };
+}
+
 exports.getPublicConfig = asyncHandler(async (_req, res) => {
   const settings = await Setting.findOne({ key: 'global' })
     .select('companyProfile paymentSettings invoiceTemplate leadStatuses leadStatusConfigs leadAgeingThresholds')
     .lean();
-  res.json({ success: true, data: { settings } });
+  res.json({ success: true, data: { settings: withPaymentLinkDefault(settings) } });
 });
 
 exports.getSettings = asyncHandler(async (_req, res) => {
@@ -19,7 +32,7 @@ exports.getSettings = asyncHandler(async (_req, res) => {
     Role.find().sort({ name: 1 }).lean(),
     Permission.find().sort({ module: 1, key: 1 }).lean(),
   ]);
-  res.json({ success: true, data: { settings, roles, permissions } });
+  res.json({ success: true, data: { settings: withPaymentLinkDefault(settings), roles, permissions } });
 });
 
 exports.updateSettings = asyncHandler(async (req, res) => {

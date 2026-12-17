@@ -445,12 +445,26 @@ async function emailInvoicePdf(invoiceId, recipientEmail, user) {
     throw new AppError('SMTP email integration is not configured on the server (.env SMTP_HOST/USER/PASS)', 400, 'SMTP_NOT_CONFIGURED');
   }
 
-  const { buffer, filename } = await getInvoicePdf(invoiceId, user);
+  const [settings, { buffer, filename }] = await Promise.all([
+    Setting.findOne({ key: 'global' }).lean(),
+    getInvoicePdf(invoiceId, user),
+  ]);
+  const razorpayLink =
+    settings?.paymentSettings?.razorpayPaymentLink || 'https://razorpay.me/@fundingbridgebusinesssolution';
+  const rem = Number(invoice.remainingAmount ?? invoice.totalAmount ?? 0);
+  const formattedTotal = Number(invoice.totalAmount || 0).toLocaleString('en-IN');
+  const formattedRem = rem.toLocaleString('en-IN');
+
+  const paymentPrompt =
+    rem > 0
+      ? `\n\nTo make your pending payment of INR ${formattedRem} online securely via Razorpay, please use our official payment link:\n${razorpayLink}\n\nKindly share the transaction reference or screenshot once completed so we can update your account and proceed promptly.`
+      : '\n\nThank you for your completed payment and continued partnership.';
+
   await transporter.sendMail({
     from: env.SMTP_FROM,
     to,
     subject: `FundingBridge ${invoice.invoiceType}: ${invoice.invoiceNumber}`,
-    text: `Dear ${invoice.clientContactPerson || invoice.clientName},\n\nPlease find attached your ${invoice.invoiceType} (${invoice.invoiceNumber}) for INR ${invoice.totalAmount}.\n\nRegards,\nFundingBridge Business Solutions Private Limited`,
+    text: `Dear ${invoice.clientContactPerson || invoice.clientName},\n\nGreetings from FundingBridge Business Solutions Private Limited!\n\nPlease find attached your ${invoice.invoiceType} (${invoice.invoiceNumber}) for INR ${formattedTotal}.${paymentPrompt}\n\nWarm regards,\nFundingBridge Business Solutions Private Limited\nhttps://fundingbridge.co.in/`,
     attachments: [{ filename, content: buffer, contentType: 'application/pdf' }],
   });
 
@@ -986,10 +1000,19 @@ async function getInvoicePdf(id, user) {
         : invoice.partPaymentTypeText,
   };
 
+  const cpWithLink = {
+    ...(settings?.companyProfile || {}),
+    bankDetails: {
+      ...(settings?.companyProfile?.bankDetails || {}),
+      razorpayPaymentLink:
+        settings?.paymentSettings?.razorpayPaymentLink || 'https://razorpay.me/@fundingbridgebusinesssolution',
+    },
+  };
+
   const buffer = await generateInvoicePdfBuffer(
     hydratedInvoice,
     client,
-    settings?.companyProfile || {},
+    cpWithLink,
     settings?.invoiceTemplate || {}
   );
 

@@ -98,6 +98,11 @@ const settingSchema = new mongoose.Schema(
       maxPaymentTermsAllowed: { type: Number, default: 6 },
       requireVerificationForManualPayments: { type: Boolean, default: true },
       currencySymbol: { type: String, default: 'INR' },
+      razorpayPaymentLink: {
+        type: String,
+        default: 'https://razorpay.me/@fundingbridgebusinesssolution',
+      },
+      paymentGreetingTemplate: { type: String, default: '' },
     },
     commissionSettings: {
       defaultType: {

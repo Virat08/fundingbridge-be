@@ -403,7 +403,9 @@ function generateInvoicePdfBuffer(invoice, client, companyProfile = {}, invoiceT
     const bank = companyProfile.bankDetails || {};
     const upiId = bank.upiId || 'fundingbridge@idfcbank';
     const accountName = bank.accountName || 'FUNDINGBRIDGE BUSINESS SOLUTIONS PRIVATE LIMITED';
+    const onlinePayLink = bank.razorpayPaymentLink || 'https://razorpay.me/@fundingbridgebusinesssolution';
     const bankRows = [
+      ['Pay Online (Razorpay)', onlinePayLink],
       ['UPI ID', upiId],
       ['Account Name', accountName],
       ['Bank Name', bank.bankName || 'IDFC FIRST'],
@@ -415,7 +417,7 @@ function generateInvoicePdfBuffer(invoice, client, companyProfile = {}, invoiceT
 
     const bankTableW = 375;
     const keyColW = 115;
-    const bankRowH = 14.5;
+    const bankRowH = 13.5;
     const bankStartY = y;
 
     bankRows.forEach(([k, v]) => {

@@ -333,7 +333,11 @@ test('PAY-NEW-01 & EMP-OPT-01: Sales Executive can add a new client inline for p
   assert.equal(prRes.body.data.clientName, 'Surya Tech Manufacturing');
   assert.equal(prRes.body.data.amount, 23600);
   assert.deepEqual(prRes.body.data.schemes, ['CGTMSE', 'PMEGP']);
-  assert.ok(prRes.body.data.paymentLink.includes('/pay/PR-'));
+  assert.equal(prRes.body.data.gatewayProvider, 'razorpay');
+  assert.equal(prRes.body.data.paymentLink, 'https://razorpay.me/@fundingbridgebusinesssolution');
+  assert.ok(prRes.body.data.greetingMessage.includes('https://razorpay.me/@fundingbridgebusinesssolution'));
+  assert.ok(prRes.body.data.greetingMessage.includes('Surya Prakash'));
+  assert.ok(prRes.body.data.greetingMessage.includes('23,600'));
 });
 
 test('APP-MULTI-01 & APP-DEL-01: Multiple services + Share% on Application, and ONLY Super Admin can delete applications', async () => {

@@ -6,7 +6,11 @@ const Application = require('../models/Application');
 const Service = require('../models/Service');
 const Invoice = require('../models/Invoice');
 const Payment = require('../models/Payment');
+const Setting = require('../models/Setting');
+const User = require('../models/User');
 const env = require('../config/env');
+
+const DEFAULT_RAZORPAY_PAYMENT_LINK = 'https://razorpay.me/@fundingbridgebusinesssolution';
 const { AppError } = require('../middleware/errorHandler');
 const { buildOwnershipScope, assertRecordAccess } = require('../middleware/rbac');
 const { nextDailySequenceId, nextSequenceId } = require('../utils/idGenerator');
@@ -28,6 +32,57 @@ function signGatewayPayload(requestId, amount, orderId) {
     .update(`${requestId}|${amount}|${orderId}`)
     .digest('hex')
     .slice(0, 24);
+}
+
+function buildPaymentGreetingMessage({
+  clientName = '',
+  contactPerson = '',
+  amount = 0,
+  description = '',
+  requestId = '',
+  paymentLink = DEFAULT_RAZORPAY_PAYMENT_LINK,
+  employeeName = '',
+  companyName = 'FundingBridge Business Solutions Private Limited',
+  customTemplate = '',
+}) {
+  const addressee = contactPerson || clientName || 'Valued Client';
+  const formattedAmt = Number(amount || 0).toLocaleString('en-IN', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const activeLink = paymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK;
+  const sender = employeeName || 'FundingBridge Advisory Team';
+
+  if (customTemplate && customTemplate.trim()) {
+    return customTemplate
+      .replace(/\{\{clientName\}\}/g, addressee)
+      .replace(/\{\{company\}\}/g, clientName || addressee)
+      .replace(/\{\{amount\}\}/g, `Rs ${formattedAmt}`)
+      .replace(/\{\{description\}\}/g, description || 'Consultancy Services')
+      .replace(/\{\{requestId\}\}/g, requestId || '')
+      .replace(/\{\{paymentLink\}\}/g, activeLink)
+      .replace(/\{\{employeeName\}\}/g, sender)
+      .trim();
+  }
+
+  return [
+    `Dear ${addressee},`,
+    '',
+    `Greetings from ${companyName}!`,
+    '',
+    'Thank you for choosing us as your trusted business funding and advisory partner.',
+    '',
+    `To proceed with ${description || 'your advisory engagement'}${requestId ? ` (Ref: ${requestId})` : ''}, kindly complete your payment of Rs ${formattedAmt} (incl. GST) securely via our official Razorpay payment link below:`,
+    '',
+    `Pay Now: ${activeLink}`,
+    '',
+    'Once completed, please share the transaction reference number or payment screenshot so our team can verify it promptly, issue your receipt, and prioritize your application.',
+    '',
+    'Warm regards,',
+    sender,
+    companyName,
+    'https://fundingbridge.co.in/',
+  ].join('\n');
 }
 
 async function expireStaleRequests() {
@@ -88,12 +143,30 @@ async function createPaymentRequest(data, user) {
 
   if (amount < 1) throw new AppError('Payable amount must be at least INR 1', 400, 'INVALID_AMOUNT');
 
+  const [settings, assignedEmp] = await Promise.all([
+    Setting.findOne({ key: 'global' }).lean(),
+    User.findById(client.assignedTo || user._id).select('fullName').lean(),
+  ]);
+  const officialPaymentLink = settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK;
+  const companyName = settings?.companyProfile?.companyName || 'FundingBridge Business Solutions Private Limited';
+
   const requestId = await nextDailySequenceId('payment_request', 'PR', 6);
   const shouldGenerateLink = data.generateLink !== false;
   const orderId = shouldGenerateLink ? `ord_${crypto.randomBytes(6).toString('hex')}` : '';
   const sig = shouldGenerateLink ? signGatewayPayload(requestId, amount, orderId) : '';
-  const paymentLink = shouldGenerateLink
-    ? `${env.CLIENT_URL}/pay/${requestId}?order=${orderId}&sig=${sig}`
+  const paymentLink = shouldGenerateLink ? officialPaymentLink : '';
+  const greetingMessage = shouldGenerateLink
+    ? buildPaymentGreetingMessage({
+        clientName: client.clientName,
+        contactPerson: client.contactPerson,
+        amount,
+        description: data.description,
+        requestId,
+        paymentLink,
+        employeeName: assignedEmp?.fullName || user.fullName,
+        companyName,
+        customTemplate: settings?.paymentSettings?.paymentGreetingTemplate || '',
+      })
     : '';
 
   const pr = await PaymentRequest.create({
@@ -112,7 +185,8 @@ async function createPaymentRequest(data, user) {
     gstAmount,
     amount,
     paymentLink,
-    gatewayProvider: 'fundingbridge_gateway',
+    greetingMessage,
+    gatewayProvider: 'razorpay',
     gatewayOrderId: orderId,
     gatewaySignature: sig,
     linkStatus: shouldGenerateLink ? 'Created' : 'Draft',
@@ -121,7 +195,7 @@ async function createPaymentRequest(data, user) {
     history: [
       {
         status: shouldGenerateLink ? 'Link Created' : 'Draft',
-        note: shouldGenerateLink ? `Payment link generated (${orderId})` : 'Saved as Draft',
+        note: shouldGenerateLink ? `Razorpay payment link generated (${orderId})` : 'Saved as Draft',
         actor: user._id,
         at: new Date(),
       },
@@ -138,15 +212,35 @@ async function generateGatewayLink(id, user) {
 
   if (pr.status === 'Paid') throw new AppError('Request is already paid', 400, 'ALREADY_PAID');
 
+  const [settings, clientDoc, empDoc] = await Promise.all([
+    Setting.findOne({ key: 'global' }).lean(),
+    Client.findById(pr.client).select('contactPerson clientName').lean(),
+    User.findById(pr.employee).select('fullName').lean(),
+  ]);
+  const officialPaymentLink = settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK;
+  const companyName = settings?.companyProfile?.companyName || 'FundingBridge Business Solutions Private Limited';
+
   const orderId = `ord_${crypto.randomBytes(6).toString('hex')}`;
   const sig = signGatewayPayload(pr.requestId, pr.amount, orderId);
+  pr.gatewayProvider = 'razorpay';
   pr.gatewayOrderId = orderId;
   pr.gatewaySignature = sig;
-  pr.paymentLink = `${env.CLIENT_URL}/pay/${pr.requestId}?order=${orderId}&sig=${sig}`;
+  pr.paymentLink = officialPaymentLink;
+  pr.greetingMessage = buildPaymentGreetingMessage({
+    clientName: clientDoc?.clientName || pr.clientName,
+    contactPerson: clientDoc?.contactPerson || '',
+    amount: pr.amount,
+    description: pr.description,
+    requestId: pr.requestId,
+    paymentLink: officialPaymentLink,
+    employeeName: empDoc?.fullName || user.fullName,
+    companyName,
+    customTemplate: settings?.paymentSettings?.paymentGreetingTemplate || '',
+  });
   pr.linkStatus = 'Created';
   pr.status = 'Link Created';
   pr.expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-  pr.history.push({ status: 'Link Created', note: `Gateway link generated (${orderId})`, actor: user._id });
+  pr.history.push({ status: 'Link Created', note: `Razorpay payment link generated (${orderId})`, actor: user._id });
   await pr.save();
   return pr;
 }
@@ -161,12 +255,45 @@ async function listPaymentRequests(queryParams, user) {
     filter.$or = [{ requestId: rx }, { description: rx }, { clientName: rx }];
   }
 
-  return PaymentRequest.find(filter)
-    .populate('client', 'clientId clientName mobile email')
-    .populate('application', 'applicationId applicationTitle')
-    .populate('employee', 'fullName employeeId')
-    .sort({ createdAt: -1 })
-    .lean();
+  const [items, settings] = await Promise.all([
+    PaymentRequest.find(filter)
+      .populate('client', 'clientId clientName contactPerson mobile email')
+      .populate('application', 'applicationId applicationTitle')
+      .populate('employee', 'fullName employeeId')
+      .sort({ createdAt: -1 })
+      .lean(),
+    Setting.findOne({ key: 'global' }).lean(),
+  ]);
+
+  const officialPaymentLink = settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK;
+  const companyName = settings?.companyProfile?.companyName || 'FundingBridge Business Solutions Private Limited';
+  const customTemplate = settings?.paymentSettings?.paymentGreetingTemplate || '';
+
+  return items.map((item) => {
+    const isLegacyInternal = !item.paymentLink || item.paymentLink.includes('/pay/PR-');
+    const resolvedLink = item.linkStatus !== 'Draft' ? officialPaymentLink : '';
+    const resolvedGreeting =
+      item.linkStatus !== 'Draft'
+        ? (!isLegacyInternal && item.greetingMessage) ||
+          buildPaymentGreetingMessage({
+            clientName: item.client?.clientName || item.clientName,
+            contactPerson: item.client?.contactPerson || '',
+            amount: item.amount,
+            description: item.description,
+            requestId: item.requestId,
+            paymentLink: resolvedLink,
+            employeeName: item.employee?.fullName || '',
+            companyName,
+            customTemplate,
+          })
+        : '';
+    return {
+      ...item,
+      paymentLink: resolvedLink,
+      greetingMessage: resolvedGreeting,
+      gatewayProvider: resolvedLink ? 'razorpay' : item.gatewayProvider,
+    };
+  });
 }
 
 async function cancelPaymentRequest(id, user) {
