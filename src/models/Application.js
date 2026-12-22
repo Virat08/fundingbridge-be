@@ -79,7 +79,7 @@ const applicationSchema = new mongoose.Schema(
     specialInstructions: { type: String, trim: true, default: '' },
     fundingRequired: { type: Number, default: 0, min: 0 },
     agreedAmount: { type: Number, default: 0, min: 0 },
-    gstMode: { type: String, enum: ['inclusive', 'exclusive'], default: 'inclusive' },
+    gstMode: { type: String, enum: ['inclusive', 'exclusive', 'none'], default: 'inclusive' },
     gstPercent: { type: Number, default: 18, min: 0, max: 100 },
     totalExclGst: { type: Number, default: 0, min: 0 },
     totalGstAmount: { type: Number, default: 0, min: 0 },
@@ -103,7 +103,7 @@ const applicationSchema = new mongoose.Schema(
     },
     verificationStatus: {
       type: String,
-      enum: ['Not Submitted', 'Pending Verification', 'Approved', 'Rejected', 'Additional Proof Required'],
+      enum: ['Not Submitted', 'Pending Verification', 'Approved', 'Rejected', 'Cancelled', 'Additional Proof Required'],
       default: 'Not Submitted',
       index: true,
     },

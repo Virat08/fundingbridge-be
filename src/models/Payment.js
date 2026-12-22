@@ -10,6 +10,8 @@ const paymentSchema = new mongoose.Schema(
     service: { type: mongoose.Schema.Types.ObjectId, ref: 'Service', default: null },
     serviceName: { type: String, trim: true, default: '' },
     totalAgreedAmount: { type: Number, required: true, min: 0 },
+    withGst: { type: Boolean, default: true },
+    gstPercent: { type: Number, default: 18, min: 0, max: 100 },
     gstAmount: { type: Number, default: 0, min: 0 },
     amountReceived: { type: Number, required: true, min: 0.01 },
     remainingAmount: { type: Number, required: true, min: 0 },

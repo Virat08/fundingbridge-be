@@ -32,6 +32,17 @@ async function submitPaymentProof({ file, body, user, ipAddress = '' }) {
   const amount = round2(body.amount);
   if (amount <= 0) throw new AppError('Payment amount must be positive', 400, 'INVALID_AMOUNT');
 
+  const rawWithGst = body.withGst;
+  const isWithoutGst =
+    rawWithGst === false ||
+    rawWithGst === 'false' ||
+    rawWithGst === '0' ||
+    Number(body.gstPercent) === 0 ||
+    (rawWithGst === undefined && app.gstMode === 'none');
+  const withGst = !isWithoutGst;
+  const gstPercent = withGst ? Math.max(Number(body.gstPercent ?? app.gstPercent ?? 18), 0) : 0;
+  const gstAmount = withGst && gstPercent > 0 ? round2(amount - amount / (1 + gstPercent / 100)) : 0;
+
   let proofDoc = null;
   if (file) {
     proofDoc = await uploadDocument({
@@ -58,6 +69,9 @@ async function submitPaymentProof({ file, body, user, ipAddress = '' }) {
     employee: app.assignedTo || user._id,
     invoice: body.invoiceId && mongoose.isValidObjectId(body.invoiceId) ? body.invoiceId : null,
     amount,
+    withGst,
+    gstPercent,
+    gstAmount,
     paymentMode: body.paymentMode || 'Bank Transfer',
     transactionReference: body.transactionReference || '',
     proofDocument: proofDoc ? proofDoc._id : null,
@@ -129,8 +143,12 @@ async function reviewVerificationProof(id, { status, adminRemarks = '' }, user) 
     throw new AppError('Employees cannot approve their own submitted payment proofs', 403, 'SELF_APPROVAL_FORBIDDEN');
   }
 
-  if (proof.status === 'Approved' && status === 'Approved') {
-    return proof; // idempotent
+  if (proof.status === 'Approved') {
+    if (status === 'Approved') return proof; // idempotent
+    throw new AppError('Approved payment proof cannot be modified', 400, 'PROOF_FINALIZED');
+  }
+  if (['Rejected', 'Cancelled'].includes(proof.status)) {
+    throw new AppError('Rejected / cancelled payment proof cannot be reviewed again', 400, 'PROOF_FINALIZED');
   }
 
   const updated = await withOptionalTransaction(async (session) => {
@@ -219,6 +237,16 @@ async function reviewVerificationProof(id, { status, adminRemarks = '' }, user) 
       // Record verified Payment
       const paymentId = await nextSequenceId('payment', 'FB-PAY', 4, session);
       const newRem = invoice ? Math.max(0, round2(invoice.remainingAmount - pDoc.amount)) : 0;
+      const proofWithGst = pDoc.withGst !== false;
+      const payGstPct = proofWithGst ? Number(pDoc.gstPercent ?? (svc?.gstPercent ?? 18)) : 0;
+      const payGstAmt = proofWithGst
+        ? pDoc.gstAmount > 0
+          ? pDoc.gstAmount
+          : payGstPct > 0
+            ? round2(pDoc.amount - pDoc.amount / (1 + payGstPct / 100))
+            : 0
+        : 0;
+
       const [payment] = await Payment.create(
         [
           {
@@ -230,7 +258,9 @@ async function reviewVerificationProof(id, { status, adminRemarks = '' }, user) 
             service: svc?._id || null,
             serviceName: app?.serviceName || '',
             totalAgreedAmount: invoice.totalAmount,
-            gstAmount: invoice.totalGstAmount,
+            withGst: proofWithGst,
+            gstPercent: payGstPct,
+            gstAmount: payGstAmt,
             amountReceived: pDoc.amount,
             remainingAmount: newRem,
             paymentDate: new Date(),
@@ -258,7 +288,7 @@ async function reviewVerificationProof(id, { status, adminRemarks = '' }, user) 
         payment,
         verificationProof: pDoc,
         grossCredit: pDoc.amount,
-        gstPercent: svc?.gstPercent ?? 18,
+        gstPercent: payGstPct,
         serviceDeduction: app?.serviceDeduction ?? svc?.serviceDeduction ?? 0,
         sharedGiven: app?.sharedGiven ?? 0,
         roleTag: app?.paymentTerm || 'Assigned',

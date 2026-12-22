@@ -29,8 +29,8 @@ async function createApplication(data, user) {
 
   const settings = await Setting.findOne({ key: 'global' }).lean();
   const maxTerms = settings?.paymentSettings?.maxPaymentTermsAllowed ?? 6;
-  const defaultGst = Number(data.gstPercent ?? settings?.paymentSettings?.defaultGstPercent ?? 18);
-  const gstMode = data.gstMode === 'exclusive' ? 'exclusive' : 'inclusive';
+  const gstMode = data.gstMode === 'none' ? 'none' : data.gstMode === 'exclusive' ? 'exclusive' : 'inclusive';
+  const defaultGst = gstMode === 'none' ? 0 : Number(data.gstPercent ?? settings?.paymentSettings?.defaultGstPercent ?? 18);
 
   let serviceDoc = null;
   if (data.serviceId && mongoose.isValidObjectId(data.serviceId)) {
@@ -51,7 +51,7 @@ async function createApplication(data, user) {
     if (!serviceDoc && svcItem) serviceDoc = svcItem;
     const qty = Math.max(Number(rs?.quantity || 1), 1);
     const unitPrice = Number(rs?.unitPrice ?? rs?.amount ?? (svcItem ? (svcItem.sellingPrice ?? svcItem.basePrice ?? 0) : 0));
-    const gstPct = Number(rs?.gstPercent ?? (svcItem?.gstPercent ?? defaultGst));
+    const gstPct = gstMode === 'none' ? 0 : Number(rs?.gstPercent ?? (svcItem?.gstPercent ?? defaultGst));
     const ded = Number(rs?.serviceDeduction ?? (svcItem?.serviceDeduction ?? 0));
     normalizedServices.push({
       service: svcItem ? svcItem._id : null,
@@ -83,7 +83,7 @@ async function createApplication(data, user) {
       if (!serviceDoc) serviceDoc = termSvc;
     }
     const rawAmt = Number(t.amount || 0);
-    const tGstPct = Number(t.gstPercent ?? (termSvc?.gstPercent ?? defaultGst));
+    const tGstPct = gstMode === 'none' ? 0 : Number(t.gstPercent ?? (termSvc?.gstPercent ?? defaultGst));
 
     let amtExcl = 0;
     let gstAmt = 0;
@@ -331,6 +331,7 @@ async function createApplication(data, user) {
         clientAadhaar: ident.aadhaar,
         clientGstin: ident.gstin,
         invoiceType: 'Proforma Invoice',
+        ...(gstMode === 'none' ? { gstType: 'NONE' } : {}),
         paymentTerms: normalizedTerms.map((t) => ({
           termLabel: t.termLabel,
           amount: t.amount,

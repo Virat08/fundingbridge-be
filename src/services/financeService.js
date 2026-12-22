@@ -619,6 +619,17 @@ async function recordPayment(data, user) {
 
   const paymentId = await nextSequenceId('payment', 'FB-PAY');
   const firstService = invoice.items[0] || {};
+  const isWithoutGst =
+    data.withGst === false ||
+    data.withGst === 'false' ||
+    Number(data.gstPercent) === 0 ||
+    (data.withGst === undefined && invoice.gstType === 'NONE');
+  const payWithGst = !isWithoutGst;
+  const payGstPct = payWithGst ? Math.max(Number(data.gstPercent ?? firstService.gstPercent ?? 18), 0) : 0;
+  const payGstAmt =
+    payWithGst && payGstPct > 0
+      ? round2(amountReceived - amountReceived / (1 + payGstPct / 100))
+      : 0;
 
   const result = await withOptionalTransaction(async (session) => {
     const projectedRemaining = autoVerify
@@ -642,7 +653,9 @@ async function recordPayment(data, user) {
           service: firstService.service || null,
           serviceName: firstService.description || '',
           totalAgreedAmount: invoice.totalAmount,
-          gstAmount: invoice.totalGstAmount,
+          withGst: payWithGst,
+          gstPercent: payGstPct,
+          gstAmount: payGstAmt,
           amountReceived,
           remainingAmount: projectedRemaining,
           paymentDate: data.paymentDate || new Date(),
@@ -674,7 +687,7 @@ async function recordPayment(data, user) {
         application: linkedApp,
         payment,
         grossCredit: amountReceived,
-        gstPercent: firstService.gstPercent ?? 18,
+        gstPercent: payGstPct,
         serviceDeduction: linkedApp?.serviceDeduction ?? 0,
         sharedGiven: linkedApp?.sharedGiven ?? 0,
         roleTag: linkedApp?.paymentTerm || 'Assigned',
@@ -765,7 +778,7 @@ async function verifyPayment(paymentId, { action = 'verify', verificationNotes =
       application: linkedApp,
       payment: p,
       grossCredit: p.amountReceived,
-      gstPercent: invoice.items?.[0]?.gstPercent ?? 18,
+      gstPercent: p.withGst === false ? 0 : (p.gstPercent ?? invoice.items?.[0]?.gstPercent ?? 18),
       serviceDeduction: linkedApp?.serviceDeduction ?? 0,
       sharedGiven: linkedApp?.sharedGiven ?? 0,
       roleTag: linkedApp?.paymentTerm || 'Assigned',

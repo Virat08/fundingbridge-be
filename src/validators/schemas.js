@@ -123,7 +123,7 @@ const createApplicationSchema = z.object({
   specialInstructions: z.string().optional(),
   fundingRequired: z.coerce.number().min(0).optional(),
   agreedAmount: z.coerce.number().min(0).optional(),
-  gstMode: z.enum(['inclusive', 'exclusive']).optional(),
+  gstMode: z.enum(['inclusive', 'exclusive', 'none']).optional(),
   gstPercent: z.coerce.number().min(0).max(100).optional(),
   paymentTerm: z.string().optional(),
   paymentTerms: z.array(z.any()).optional(),
@@ -227,6 +227,8 @@ const recordPaymentSchema = z.object({
     .optional(),
   transactionReference: z.string().optional(),
   notes: z.string().optional(),
+  withGst: z.union([z.boolean(), z.string()]).optional(),
+  gstPercent: z.coerce.number().min(0).max(100).optional(),
   confirmVerification: z.boolean().optional(),
   verificationNotes: z.string().optional(),
 });

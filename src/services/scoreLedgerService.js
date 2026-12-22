@@ -38,13 +38,17 @@ async function postScoreLedgerForVerifiedPayment({
   }
 
   const gross = round2(grossCredit);
-  // Inclusive GST extraction: if gross includes 18% GST, GST = gross - gross / 1.18
-  const gstDeduction =
-    payment?.gstAmount && payment?.totalAgreedAmount > 0
+  const paymentHasGst = payment?.withGst !== false && Number(gstPercent) > 0;
+  // Inclusive GST extraction: only deduct GST when payment was recorded With GST
+  const gstDeduction = !paymentHasGst
+    ? 0
+    : payment?.gstAmount > 0 && payment?.totalAgreedAmount > 0 && payment?.gstAmount >= gross * 0.25
       ? round2((gross * payment.gstAmount) / payment.totalAgreedAmount)
-      : gstPercent > 0
-        ? round2(gross - gross / (1 + gstPercent / 100))
-        : 0;
+      : payment?.gstAmount > 0 && payment.gstAmount < gross
+        ? round2(payment.gstAmount)
+        : gstPercent > 0
+          ? round2(gross - gross / (1 + gstPercent / 100))
+          : 0;
 
   const svcDed = round2(serviceDeduction ?? application?.serviceDeduction ?? serviceDoc?.serviceDeduction ?? 0);
   const shared = round2(sharedGiven ?? application?.sharedGiven ?? 0);

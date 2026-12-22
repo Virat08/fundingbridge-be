@@ -4,6 +4,7 @@ const VERIFICATION_STATUSES = [
   'Pending Verification',
   'Approved',
   'Rejected',
+  'Cancelled',
   'Additional Proof Required',
 ];
 
@@ -18,6 +19,9 @@ const verificationProofSchema = new mongoose.Schema(
     payment: { type: mongoose.Schema.Types.ObjectId, ref: 'Payment', default: null },
     invoice: { type: mongoose.Schema.Types.ObjectId, ref: 'Invoice', default: null },
     amount: { type: Number, required: true, min: 0.01 },
+    withGst: { type: Boolean, default: true },
+    gstPercent: { type: Number, default: 18, min: 0, max: 100 },
+    gstAmount: { type: Number, default: 0, min: 0 },
     paymentMode: { type: String, default: 'Bank Transfer' },
     transactionReference: { type: String, trim: true, default: '' },
     proofDocument: { type: mongoose.Schema.Types.ObjectId, ref: 'Document', default: null },

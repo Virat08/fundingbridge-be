@@ -398,3 +398,115 @@ test('APP-MULTI-01 & APP-DEL-01: Multiple services + Share% on Application, and 
     .set('Authorization', `Bearer ${execToken}`);
   assert.equal(afterClient.body.data.client.totalAgreedFees, 0, 'Unpaid proforma removed cleanly upon app delete');
 });
+
+test('VQ-REJ-01 & PAY-GST-01: Rejected Verification Proofs lock finalized state; Employees can choose With GST vs Without GST when recording payments', async () => {
+  const cRes = await request(app)
+    .post('/api/v1/clients')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      clientName: 'GST Choice Builders Pvt Ltd',
+      contactPerson: 'Rohit Mehta',
+      mobile: '9822334455',
+      state: 'Uttar Pradesh',
+    });
+  assert.equal(cRes.status, 201);
+  const cId = cRes.body.data._id;
+
+  // 1. Application created Without GST (gstMode: 'none')
+  const appRes = await request(app)
+    .post('/api/v1/applications')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      clientId: cId,
+      services: [{ serviceId: serviceDoc?._id, serviceName: 'Udyam Registration', quantity: 1, unitPrice: 10000, gstPercent: 0 }],
+      agreedAmount: 10000,
+      gstMode: 'none',
+      gstPercent: 0,
+      paymentTerms: [
+        { termLabel: 'Term 1', amount: 5000, serviceId: serviceDoc?._id },
+        { termLabel: 'Term 2', amount: 5000, serviceId: serviceDoc?._id },
+      ],
+    });
+  assert.equal(appRes.status, 201);
+  const appId = appRes.body.data._id;
+  const invId = appRes.body.data.proformaInvoice._id;
+  assert.equal(appRes.body.data.proformaInvoice.totalGstAmount, 0, 'Without-GST application proforma must have 0 GST');
+  assert.equal(appRes.body.data.proformaInvoice.gstType, 'NONE');
+
+  // 2. Submit Proof #1 -> Reject -> ensure finalized proof cannot be re-reviewed
+  const proof1 = await request(app)
+    .post('/api/v1/verification-queue')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      applicationId: appId,
+      amount: 5000,
+      withGst: false,
+      gstPercent: 0,
+      paymentMode: 'Bank Transfer',
+      transactionReference: 'REF-REJECT-ME',
+    });
+  assert.equal(proof1.status, 201);
+  assert.equal(proof1.body.data.withGst, false);
+  assert.equal(proof1.body.data.gstPercent, 0);
+
+  const rejectRes = await request(app)
+    .patch(`/api/v1/verification-queue/${proof1.body.data._id}/review`)
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .send({ status: 'Rejected', adminRemarks: 'Screenshot unclear' });
+  assert.equal(rejectRes.status, 200);
+  assert.equal(rejectRes.body.data.status, 'Rejected');
+
+  const retryAfterReject = await request(app)
+    .patch(`/api/v1/verification-queue/${proof1.body.data._id}/review`)
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .send({ status: 'Approved', adminRemarks: 'Should be blocked' });
+  assert.equal(retryAfterReject.status, 400, 'Rejected verification proof must remain cancelled/finalized');
+
+  // 3. Submit Proof #2 Explicitly Without GST -> Approve -> Payment & ScoreLedger have 0 GST deduction
+  const proof2 = await request(app)
+    .post('/api/v1/verification-queue')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      applicationId: appId,
+      amount: 5000,
+      withGst: false,
+      gstPercent: 0,
+      paymentMode: 'UPI',
+      transactionReference: 'UTR-NOGST-5000',
+    });
+  assert.equal(proof2.status, 201);
+
+  const approveNoGst = await request(app)
+    .patch(`/api/v1/verification-queue/${proof2.body.data._id}/review`)
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .send({ status: 'Approved', adminRemarks: 'Verified Without GST' });
+  assert.equal(approveNoGst.status, 200);
+
+  const paysRes = await request(app)
+    .get('/api/v1/payments')
+    .set('Authorization', `Bearer ${execToken}`)
+    .query({ clientId: cId });
+  assert.equal(paysRes.status, 200);
+  const pNoGst = paysRes.body.data.items.find((p) => p.transactionReference === 'UTR-NOGST-5000');
+  assert.ok(pNoGst, 'Approved Without-GST payment must exist');
+  assert.equal(pNoGst.withGst, false);
+  assert.equal(pNoGst.gstPercent, 0);
+  assert.equal(pNoGst.gstAmount, 0);
+
+  // 4. Record another payment via /payments choosing With GST (18%) explicitly
+  const payWithGstRes = await request(app)
+    .post('/api/v1/payments')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      invoiceId: invId,
+      amountReceived: 2360,
+      withGst: true,
+      gstPercent: 18,
+      paymentMode: 'NEFT',
+      transactionReference: 'NEFT-WITHGST-2360',
+    });
+  assert.equal(payWithGstRes.status, 201);
+  assert.equal(payWithGstRes.body.data.withGst, true);
+  assert.equal(payWithGstRes.body.data.gstPercent, 18);
+  assert.equal(payWithGstRes.body.data.gstAmount, 360);
+});
