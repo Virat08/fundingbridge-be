@@ -52,6 +52,14 @@ exports.getProfile = asyncHandler(async (req, res) => {
 
 exports.update = asyncHandler(async (req, res) => {
   const client = await clientService.updateClient(req.params.id, req.body, req.user);
+  await logAudit({
+    req,
+    action: 'UPDATE_CLIENT',
+    module: 'Clients',
+    targetType: 'Client',
+    targetId: client._id,
+    summary: `Updated client ${client.clientId} (${client.clientName})`,
+  });
   res.json({ success: true, data: client });
 });
 

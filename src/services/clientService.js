@@ -355,30 +355,256 @@ async function getClientProfile(id, user) {
   return { client, applications, payments, invoices, documents };
 }
 
+function round2(n) {
+  return Math.round(Number(n || 0) * 100) / 100;
+}
+
 async function updateClient(id, updates, user) {
   const client = await Client.findById(id);
   if (!client) throw new AppError('Client not found', 404, 'NOT_FOUND');
   await assertRecordAccess(user, client.assignedTo);
 
-  const allowed = ['clientName', 'contactPerson', 'alternateMobile', 'email', 'businessDetails', 'address', 'gstin', 'aadhaarNumber', 'closedBy', 'status'];
+  const prevAgreed = round2(client.totalAgreedFees);
+  const changedFields = [];
+
+  if (updates.mobile !== undefined) {
+    const normNewMobile = normalizeMobile(updates.mobile);
+    if (!normNewMobile || normNewMobile.length < 10) {
+      throw new AppError('Valid 10-digit mobile number is required', 400, 'INVALID_MOBILE');
+    }
+    if (normNewMobile !== client.mobile) {
+      const existingDup = await Client.findOne({
+        _id: { $ne: client._id },
+        $or: [{ mobile: normNewMobile }, { alternateMobile: normNewMobile }],
+      })
+        .select('clientId clientName')
+        .lean();
+      if (existingDup) {
+        throw new AppError(
+          `Mobile number already registered to ${existingDup.clientId} (${existingDup.clientName})`,
+          409,
+          'DUPLICATE_CLIENT'
+        );
+      }
+      client.mobile = normNewMobile;
+      changedFields.push('mobile');
+    }
+  }
+
+  const allowed = ['clientName', 'contactPerson', 'alternateMobile', 'email', 'gstin', 'closedBy', 'notes'];
   if (user.role !== ROLES.SALES_EXECUTIVE) {
-    allowed.push('assignedTo', 'totalAgreedFees');
+    allowed.push('assignedTo', 'status');
   }
   for (const f of allowed) {
-    if (updates[f] !== undefined) client[f] = updates[f];
+    if (updates[f] !== undefined) {
+      let nextVal = updates[f];
+      if (f === 'alternateMobile') nextVal = nextVal ? normalizeMobile(nextVal) : '';
+      if (f === 'email') nextVal = nextVal ? String(nextVal).trim().toLowerCase() : '';
+      if (f === 'gstin') nextVal = nextVal ? String(nextVal).toUpperCase().trim() : '';
+      if (f === 'closedBy' && !nextVal) nextVal = null;
+      if (f === 'assignedTo' && !nextVal) continue;
+      if (String(client[f] ?? '') !== String(nextVal ?? '')) {
+        changedFields.push(f);
+      }
+      client[f] = nextVal;
+    }
+  }
+
+  // Merge businessDetails & address without wiping unedited keys
+  client.businessDetails = client.businessDetails || {};
+  if (updates.businessDetails && typeof updates.businessDetails === 'object') {
+    Object.assign(client.businessDetails, updates.businessDetails);
+    changedFields.push('businessDetails');
+  }
+  if (updates.businessType !== undefined) {
+    client.businessDetails.businessType = String(updates.businessType || '').trim();
+    changedFields.push('businessType');
   }
   if (updates.pan !== undefined) {
-    client.businessDetails = client.businessDetails || {};
     client.businessDetails.pan = String(updates.pan || '').toUpperCase().trim();
+    changedFields.push('pan');
   }
   if (updates.aadhaarNumber !== undefined) {
-    client.businessDetails = client.businessDetails || {};
-    client.businessDetails.aadhaar = String(updates.aadhaarNumber || '').replace(/\s+/g, '').trim();
-    client.aadhaarNumber = client.businessDetails.aadhaar;
+    const cleanAadhaar = String(updates.aadhaarNumber || '').replace(/\s+/g, '').trim();
+    client.businessDetails.aadhaar = cleanAadhaar;
+    client.aadhaarNumber = cleanAadhaar;
+    changedFields.push('aadhaarNumber');
   }
-  client.outstandingAmount = Math.max(0, Math.round((client.totalAgreedFees - client.totalAmountPaid) * 100) / 100);
+  if (updates.udyamNumber !== undefined) {
+    client.businessDetails.udyamNumber = String(updates.udyamNumber || '').toUpperCase().trim();
+  }
+
+  client.address = client.address || {};
+  if (updates.address && typeof updates.address === 'object') {
+    Object.assign(client.address, updates.address);
+    changedFields.push('address');
+  }
+  if (updates.addressLine1 !== undefined) client.address.line1 = String(updates.addressLine1 || '').trim();
+  if (updates.city !== undefined) client.address.city = String(updates.city || '').trim();
+  if (updates.state !== undefined) client.address.state = String(updates.state || '').trim();
+  if (updates.pincode !== undefined) client.address.pincode = String(updates.pincode || '').trim();
+
+  // Propagate identity edits onto non-cancelled Invoices & Applications
+  const invIdentitySet = {};
+  const appIdentitySet = {};
+  if (updates.clientName !== undefined) {
+    invIdentitySet.clientName = client.clientName;
+    appIdentitySet.clientName = client.clientName;
+  }
+  if (updates.contactPerson !== undefined) {
+    invIdentitySet.clientContactPerson = client.contactPerson;
+    appIdentitySet.contactPerson = client.contactPerson;
+  }
+  if (updates.gstin !== undefined) {
+    invIdentitySet.clientGstin = client.gstin;
+    appIdentitySet['identification.gstin'] = client.gstin;
+  }
+  if (updates.pan !== undefined) {
+    invIdentitySet.clientPan = client.businessDetails?.pan || '';
+    appIdentitySet['identification.pan'] = client.businessDetails?.pan || '';
+  }
+  if (updates.aadhaarNumber !== undefined) {
+    invIdentitySet.clientAadhaar = client.aadhaarNumber || '';
+    appIdentitySet['identification.aadhaar'] = client.aadhaarNumber || '';
+  }
+  if (Object.keys(invIdentitySet).length > 0) {
+    await Invoice.updateMany(
+      { client: client._id, status: { $nin: ['Cancelled', 'Refunded'] } },
+      { $set: invIdentitySet }
+    );
+  }
+  if (Object.keys(appIdentitySet).length > 0) {
+    await Application.updateMany({ client: client._id }, { $set: appIdentitySet });
+  }
+
+  // Reconcile verified payments total & allow Employees and Admin to correct Total Agreed Fees
+  const verifiedPays = await Payment.find({
+    client: client._id,
+    verificationStatus: 'verified',
+    paymentStatus: { $ne: 'Refunded' },
+  })
+    .select('amountReceived')
+    .lean();
+  if (verifiedPays.length > 0) {
+    client.totalAmountPaid = round2(verifiedPays.reduce((s, p) => s + Number(p.amountReceived || 0), 0));
+  }
+
+  if (updates.totalAgreedFees !== undefined && updates.totalAgreedFees !== '') {
+    const newAgreed = Math.max(0, round2(updates.totalAgreedFees));
+    client.totalAgreedFees = newAgreed;
+    if (Math.abs(newAgreed - prevAgreed) > 0.01) {
+      changedFields.push(`totalAgreedFees (${prevAgreed} -> ${newAgreed})`);
+    }
+
+    // Sync the client's primary active Invoice & linked Application so syncClientFinancials never reverts this fix
+    const childTaxes = await Invoice.find({
+      client: client._id,
+      parentProformaInvoice: { $ne: null },
+      invoiceType: 'Tax Invoice',
+      status: { $nin: ['Cancelled', 'Refunded'] },
+    })
+      .select('parentProformaInvoice')
+      .lean();
+    const supersededIds = childTaxes.map((t) => t.parentProformaInvoice).filter(Boolean);
+
+    const activeInvoices = await Invoice.find({
+      client: client._id,
+      status: { $nin: ['Cancelled', 'Refunded'] },
+      supersededByTaxInvoice: { $ne: true },
+      ...(supersededIds.length > 0 ? { _id: { $nin: supersededIds } } : {}),
+    }).sort({ createdAt: -1 });
+
+    if (activeInvoices.length > 0) {
+      const primaryInv = activeInvoices[0];
+      const otherTotal = round2(activeInvoices.slice(1).reduce((s, inv) => s + Number(inv.totalAmount || 0), 0));
+      const newInvTotal = Math.max(0, round2(newAgreed - otherTotal));
+
+      if (Math.abs(Number(primaryInv.totalAmount || 0) - newInvTotal) > 0.01) {
+        const oldInvTotal = Number(primaryInv.totalAmount || 0);
+        const isNoGst = primaryInv.gstType === 'NONE' || Number(primaryInv.totalGstAmount || 0) === 0;
+        const gstPct = isNoGst ? 0 : Number(primaryInv.items?.[0]?.gstPercent ?? 18);
+        const taxable = isNoGst || gstPct <= 0 ? newInvTotal : round2(newInvTotal / (1 + gstPct / 100));
+        const gst = round2(newInvTotal - taxable);
+        const cgst = !isNoGst && primaryInv.gstType === 'CGST_SGST' ? round2(gst / 2) : 0;
+        const sgst = !isNoGst && primaryInv.gstType === 'CGST_SGST' ? round2(gst - cgst) : 0;
+        const igst = !isNoGst && primaryInv.gstType === 'IGST' ? gst : 0;
+
+        primaryInv.subtotal = taxable;
+        primaryInv.totalGstAmount = gst;
+        primaryInv.cgstAmount = cgst;
+        primaryInv.sgstAmount = sgst;
+        primaryInv.igstAmount = igst;
+        primaryInv.totalAmount = newInvTotal;
+        primaryInv.remainingAmount = Math.max(0, round2(newInvTotal - Number(primaryInv.paidAmount || 0)));
+        primaryInv.status =
+          primaryInv.paidAmount >= newInvTotal && newInvTotal > 0
+            ? 'Paid'
+            : primaryInv.paidAmount > 0
+              ? 'Partially Paid'
+              : 'Issued';
+
+        if (Array.isArray(primaryInv.items) && primaryInv.items.length === 1) {
+          const qty = Math.max(Number(primaryInv.items[0].quantity || 1), 1);
+          primaryInv.items[0].unitPrice = round2(taxable / qty);
+          primaryInv.items[0].taxableAmount = taxable;
+          primaryInv.items[0].gstAmount = gst;
+          primaryInv.items[0].lineTotal = newInvTotal;
+        } else if (Array.isArray(primaryInv.items) && primaryInv.items.length > 1 && oldInvTotal > 0) {
+          const ratio = newInvTotal / oldInvTotal;
+          primaryInv.items.forEach((it) => {
+            it.unitPrice = round2(it.unitPrice * ratio);
+            it.taxableAmount = round2(it.taxableAmount * ratio);
+            it.gstAmount = round2(it.gstAmount * ratio);
+            it.lineTotal = round2(it.lineTotal * ratio);
+          });
+        }
+
+        if (primaryInv.paidAmount > 0 && primaryInv.remainingAmount > 0) {
+          primaryInv.paymentTerms = [
+            { termLabel: 'Term 1', amount: round2(primaryInv.paidAmount), status: 'Paid' },
+            { termLabel: 'Term 2', amount: round2(primaryInv.remainingAmount), dueDate: primaryInv.dueDate, status: 'Pending' },
+          ];
+        } else if (primaryInv.paidAmount >= newInvTotal && Array.isArray(primaryInv.paymentTerms) && primaryInv.paymentTerms.length > 0) {
+          if (primaryInv.paymentTerms.length === 1) {
+            primaryInv.paymentTerms[0].amount = newInvTotal;
+          }
+          primaryInv.paymentTerms.forEach((t) => {
+            t.status = 'Paid';
+          });
+        }
+
+        await primaryInv.save();
+
+        if (primaryInv.application) {
+          await Application.findByIdAndUpdate(primaryInv.application, {
+            $set: {
+              agreedAmount: newInvTotal,
+              totalExclGst: taxable,
+              totalGstAmount: gst,
+              paymentStatus: primaryInv.status,
+            },
+          });
+        }
+      }
+    }
+  }
+
+  client.outstandingAmount = Math.max(0, round2(Number(client.totalAgreedFees || 0) - Number(client.totalAmountPaid || 0)));
+
+  if (changedFields.length > 0) {
+    client.communicationHistory = client.communicationHistory || [];
+    client.communicationHistory.push({
+      channel: 'Note',
+      summary: `Client details updated by ${user.fullName || 'User'}: ${changedFields.join(', ')}`,
+      loggedBy: user._id,
+      loggedAt: new Date(),
+    });
+  }
+
   await client.save();
-  return client;
+  return Client.findById(client._id)
+    .populate('assignedTo', 'fullName employeeId email mobile')
+    .populate('closedBy', 'fullName employeeId email');
 }
 
 async function addClientCommunication(id, { channel, summary }, user) {

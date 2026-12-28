@@ -510,3 +510,85 @@ test('VQ-REJ-01 & PAY-GST-01: Rejected Verification Proofs lock finalized state;
   assert.equal(payWithGstRes.body.data.gstPercent, 18);
   assert.equal(payWithGstRes.body.data.gstAmount, 360);
 });
+
+test('CLIENT-EDIT-01: Employee & Admin can edit Client details & Total Agreed Fees (syncing active Invoice/Application), while enforcing ownership RBAC', async () => {
+  const cRes = await request(app)
+    .post('/api/v1/clients')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      clientName: 'Livin Hospitality Typo',
+      contactPerson: 'Audumbar Vaze',
+      mobile: '9420696639',
+      state: 'Maharashtra',
+    });
+  assert.equal(cRes.status, 201);
+  const cId = cRes.body.data._id;
+
+  // Create application with wrong initial agreedAmount = 12500
+  const appRes = await request(app)
+    .post('/api/v1/applications')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      clientId: cId,
+      services: [{ serviceId: serviceDoc?._id, serviceName: 'Consultancy', quantity: 1, unitPrice: 12500, gstPercent: 0 }],
+      agreedAmount: 12500,
+      gstMode: 'none',
+      gstPercent: 0,
+      paymentTerms: [{ termLabel: 'Term 1', amount: 12500, serviceId: serviceDoc?._id }],
+    });
+  assert.equal(appRes.status, 201);
+  const appId = appRes.body.data._id;
+
+  // Approve 2 payments totaling 25,000 via Verification Queue (simulating totalAmountPaid = 25000 vs wrong agreed 12500)
+  for (const ref of ['LIVIIN-T1', 'LIVIIN-T2']) {
+    const pReq = await request(app)
+      .post('/api/v1/verification-queue')
+      .set('Authorization', `Bearer ${execToken}`)
+      .send({ applicationId: appId, amount: 12500, withGst: false, gstPercent: 0, transactionReference: ref });
+    assert.equal(pReq.status, 201);
+    const rev = await request(app)
+      .patch(`/api/v1/verification-queue/${pReq.body.data._id}/review`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ status: 'Approved' });
+    assert.equal(rev.status, 200);
+  }
+
+  // Other Sales Executive CANNOT edit this client
+  const otherLogin = await request(app)
+    .post('/api/v1/auth/login')
+    .send({ email: 'nishant@fundingbridge.co.in', password: 'Test@12345' });
+  const otherForbidden = await request(app)
+    .patch(`/api/v1/clients/${cId}`)
+    .set('Authorization', `Bearer ${otherLogin.body.data.accessToken}`)
+    .send({ clientName: 'Hijack' });
+  assert.equal(otherForbidden.status, 403);
+
+  // Owning Employee CAN edit wrong details & fix Total Agreed Fees 12500 -> 25000
+  const empEdit = await request(app)
+    .patch(`/api/v1/clients/${cId}`)
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      clientName: 'Liviin Hospitality Pvt Ltd',
+      contactPerson: 'Audumbar Nagnathappa Vaze',
+      businessType: 'Private Limited',
+      pan: 'AAACL1234F',
+      aadhaarNumber: '123412341234',
+      gstin: '27AAACL1234F1Z2',
+      totalAgreedFees: 25000,
+    });
+  assert.equal(empEdit.status, 200);
+  assert.equal(empEdit.body.data.clientName, 'Liviin Hospitality Pvt Ltd');
+  assert.equal(empEdit.body.data.totalAgreedFees, 25000);
+  assert.equal(empEdit.body.data.totalAmountPaid, 25000);
+  assert.equal(empEdit.body.data.outstandingAmount, 0);
+
+  // Verify synced Profile, Invoice & Application all reflect 25000
+  const profRes = await request(app)
+    .get(`/api/v1/clients/${cId}`)
+    .set('Authorization', `Bearer ${superAdminToken}`);
+  assert.equal(profRes.status, 200);
+  assert.equal(profRes.body.data.client.totalAgreedFees, 25000);
+  assert.equal(profRes.body.data.invoices[0].totalAmount, 25000);
+  assert.equal(profRes.body.data.invoices[0].status, 'Paid');
+  assert.equal(profRes.body.data.applications[0].agreedAmount, 25000);
+});
