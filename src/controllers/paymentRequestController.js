@@ -49,11 +49,25 @@ exports.reconcile = asyncHandler(async (req, res) => {
 });
 
 exports.webhook = asyncHandler(async (req, res) => {
-  const { requestId, gatewayPaymentId, signature } = req.body;
-  const pr = await paymentRequestService.settlePaymentRequest({
-    requestId,
-    gatewayPaymentId,
-    signature,
-  });
+  const pr = await paymentRequestService.handleRazorpayWebhook(req.headers, req.body);
   res.json({ success: true, data: pr });
+});
+
+exports.getPublicDetails = asyncHandler(async (req, res) => {
+  const data = await paymentRequestService.getPublicPaymentRequest(req.params.requestId, req.query.sig);
+  res.json({ success: true, data });
+});
+
+exports.createPublicRazorpayOrder = asyncHandler(async (req, res) => {
+  const data = await paymentRequestService.createPublicRazorpayOrder(req.params.requestId, req.query.sig || req.body?.sig);
+  res.json({ success: true, data });
+});
+
+exports.verifyPublicRazorpayPayment = asyncHandler(async (req, res) => {
+  const pr = await paymentRequestService.verifyPublicRazorpayPayment({
+    requestId: req.params.requestId,
+    sig: req.query.sig || req.body?.sig,
+    ...req.body,
+  });
+  res.json({ success: true, data: { requestId: pr.requestId, status: pr.status, paidAt: pr.paidAt } });
 });

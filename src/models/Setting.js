@@ -102,6 +102,9 @@ const settingSchema = new mongoose.Schema(
         type: String,
         default: 'https://razorpay.me/@fundingbridgebusinesssolution',
       },
+      razorpayKeyId: { type: String, default: '' },
+      razorpayKeySecret: { type: String, default: '' },
+      razorpayWebhookSecret: { type: String, default: '' },
       paymentGreetingTemplate: { type: String, default: '' },
     },
     commissionSettings: {

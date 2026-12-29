@@ -19,8 +19,13 @@ const { calculateCommissionForPayment } = require('./commissionService');
 const { postScoreLedgerForVerifiedPayment } = require('./scoreLedgerService');
 const { createNotification } = require('./notificationService');
 const { createClient } = require('./clientService');
+const razorpayService = require('./razorpayService');
 const { withOptionalTransaction } = require('../config/db');
 const { ROLES } = require('../config/roles');
+
+function getPrimaryClientUrl() {
+  return (env.CLIENT_URL || 'http://localhost:5173').split(',')[0].trim().replace(/\/+$/, '');
+}
 
 function round2(n) {
   return Math.round(Number(n || 0) * 100) / 100;
@@ -72,7 +77,7 @@ function buildPaymentGreetingMessage({
     '',
     'Thank you for choosing us as your trusted business funding and advisory partner.',
     '',
-    `To proceed with ${description || 'your advisory engagement'}${requestId ? ` (Ref: ${requestId})` : ''}, kindly complete your payment of Rs ${formattedAmt} (incl. GST) securely via our official Razorpay payment link below:`,
+    `To proceed with ${description || 'your advisory engagement'}${requestId ? ` (Ref: ${requestId})` : ''}, kindly complete your fixed payment of Rs ${formattedAmt} (incl. GST) securely via our official payment link below:`,
     '',
     `Pay Now: ${activeLink}`,
     '',
@@ -154,7 +159,42 @@ async function createPaymentRequest(data, user) {
   const shouldGenerateLink = data.generateLink !== false;
   const orderId = shouldGenerateLink ? `ord_${crypto.randomBytes(6).toString('hex')}` : '';
   const sig = shouldGenerateLink ? signGatewayPayload(requestId, amount, orderId) : '';
-  const paymentLink = shouldGenerateLink ? officialPaymentLink : '';
+  const lockedPortalUrl = shouldGenerateLink ? `${getPrimaryClientUrl()}/pay/${requestId}?sig=${sig}` : '';
+
+  let paymentLink = lockedPortalUrl;
+  let gatewayPaymentLinkId = '';
+  let gatewayOrderId = orderId;
+  let historyNote = shouldGenerateLink ? `Fixed-amount payment link generated (${orderId})` : 'Saved as Draft';
+
+  const rzpCreds = razorpayService.resolveRazorpayCredentials(settings);
+  if (shouldGenerateLink && rzpCreds.enabled && process.env.NODE_ENV !== 'test') {
+    try {
+      const rzpRes = await razorpayService.createRazorpayPaymentLink(
+        {
+          amount,
+          description: data.description,
+          referenceId: requestId,
+          customer: {
+            name: client.contactPerson || client.clientName,
+            email: client.email,
+            contact: client.mobile,
+          },
+          callbackUrl: `${lockedPortalUrl}&paid=1`,
+          notes: { requestId, clientId: client.clientId, clientName: client.clientName },
+          expireBy: data.expiresAt || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+        },
+        rzpCreds
+      );
+      paymentLink = rzpRes.short_url;
+      gatewayPaymentLinkId = rzpRes.id || '';
+      if (rzpRes.order_id) gatewayOrderId = rzpRes.order_id;
+      historyNote = `Razorpay fixed-amount Payment Link generated (${rzpRes.id})`;
+    } catch {
+      // Fallback cleanly to locked CRM checkout portal (/pay/:requestId)
+      paymentLink = lockedPortalUrl;
+    }
+  }
+
   const greetingMessage = shouldGenerateLink
     ? buildPaymentGreetingMessage({
         clientName: client.clientName,
@@ -187,7 +227,8 @@ async function createPaymentRequest(data, user) {
     paymentLink,
     greetingMessage,
     gatewayProvider: 'razorpay',
-    gatewayOrderId: orderId,
+    gatewayPaymentLinkId,
+    gatewayOrderId,
     gatewaySignature: sig,
     linkStatus: shouldGenerateLink ? 'Created' : 'Draft',
     status: shouldGenerateLink ? 'Link Created' : 'Draft',
@@ -195,7 +236,7 @@ async function createPaymentRequest(data, user) {
     history: [
       {
         status: shouldGenerateLink ? 'Link Created' : 'Draft',
-        note: shouldGenerateLink ? `Razorpay payment link generated (${orderId})` : 'Saved as Draft',
+        note: historyNote,
         actor: user._id,
         at: new Date(),
       },
@@ -214,25 +255,52 @@ async function generateGatewayLink(id, user) {
 
   const [settings, clientDoc, empDoc] = await Promise.all([
     Setting.findOne({ key: 'global' }).lean(),
-    Client.findById(pr.client).select('contactPerson clientName').lean(),
+    Client.findById(pr.client).select('contactPerson clientName email mobile clientId').lean(),
     User.findById(pr.employee).select('fullName').lean(),
   ]);
-  const officialPaymentLink = settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK;
   const companyName = settings?.companyProfile?.companyName || 'FundingBridge Business Solutions Private Limited';
 
   const orderId = `ord_${crypto.randomBytes(6).toString('hex')}`;
   const sig = signGatewayPayload(pr.requestId, pr.amount, orderId);
+  const lockedPortalUrl = `${getPrimaryClientUrl()}/pay/${pr.requestId}?sig=${sig}`;
+  let resolvedLink = lockedPortalUrl;
+
+  const rzpCreds = razorpayService.resolveRazorpayCredentials(settings);
+  if (rzpCreds.enabled && process.env.NODE_ENV !== 'test') {
+    try {
+      const rzpRes = await razorpayService.createRazorpayPaymentLink(
+        {
+          amount: pr.amount,
+          description: pr.description,
+          referenceId: pr.requestId,
+          customer: {
+            name: clientDoc?.contactPerson || pr.clientName,
+            email: clientDoc?.email,
+            contact: clientDoc?.mobile,
+          },
+          callbackUrl: `${lockedPortalUrl}&paid=1`,
+          notes: { requestId: pr.requestId, clientId: clientDoc?.clientId || '', clientName: pr.clientName },
+        },
+        rzpCreds
+      );
+      resolvedLink = rzpRes.short_url;
+      pr.gatewayPaymentLinkId = rzpRes.id || '';
+    } catch {
+      resolvedLink = lockedPortalUrl;
+    }
+  }
+
   pr.gatewayProvider = 'razorpay';
   pr.gatewayOrderId = orderId;
   pr.gatewaySignature = sig;
-  pr.paymentLink = officialPaymentLink;
+  pr.paymentLink = resolvedLink;
   pr.greetingMessage = buildPaymentGreetingMessage({
     clientName: clientDoc?.clientName || pr.clientName,
     contactPerson: clientDoc?.contactPerson || '',
     amount: pr.amount,
     description: pr.description,
     requestId: pr.requestId,
-    paymentLink: officialPaymentLink,
+    paymentLink: resolvedLink,
     employeeName: empDoc?.fullName || user.fullName,
     companyName,
     customTemplate: settings?.paymentSettings?.paymentGreetingTemplate || '',
@@ -240,7 +308,7 @@ async function generateGatewayLink(id, user) {
   pr.linkStatus = 'Created';
   pr.status = 'Link Created';
   pr.expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-  pr.history.push({ status: 'Link Created', note: `Razorpay payment link generated (${orderId})`, actor: user._id });
+  pr.history.push({ status: 'Link Created', note: `Fixed-amount payment link generated (${orderId})`, actor: user._id });
   await pr.save();
   return pr;
 }
@@ -265,16 +333,28 @@ async function listPaymentRequests(queryParams, user) {
     Setting.findOne({ key: 'global' }).lean(),
   ]);
 
-  const officialPaymentLink = settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK;
+  const primaryClientUrl = getPrimaryClientUrl();
   const companyName = settings?.companyProfile?.companyName || 'FundingBridge Business Solutions Private Limited';
   const customTemplate = settings?.paymentSettings?.paymentGreetingTemplate || '';
 
   return items.map((item) => {
-    const isLegacyInternal = !item.paymentLink || item.paymentLink.includes('/pay/PR-');
-    const resolvedLink = item.linkStatus !== 'Draft' ? officialPaymentLink : '';
+    const sig = item.gatewaySignature || signGatewayPayload(item.requestId, item.amount, item.gatewayOrderId || '');
+    const isBareStaticHandle =
+      item.paymentLink &&
+      item.paymentLink.includes('razorpay.me/@') &&
+      !item.paymentLink.includes('?amount=');
+    const hasLockedLink = item.paymentLink && !isBareStaticHandle && !item.paymentLink.includes('order=');
+    const resolvedLink =
+      item.linkStatus !== 'Draft'
+        ? hasLockedLink
+          ? item.paymentLink
+          : `${primaryClientUrl}/pay/${item.requestId}?sig=${sig}`
+        : '';
+
+    const needsGreetingRebuild = !item.greetingMessage || isBareStaticHandle;
     const resolvedGreeting =
       item.linkStatus !== 'Draft'
-        ? (!isLegacyInternal && item.greetingMessage) ||
+        ? (!needsGreetingRebuild && item.greetingMessage) ||
           buildPaymentGreetingMessage({
             clientName: item.client?.clientName || item.clientName,
             contactPerson: item.client?.contactPerson || '',
@@ -464,10 +544,171 @@ async function settlePaymentRequest({ requestId, gatewayPaymentId, signature, ad
   return settled;
 }
 
+async function verifyPublicSignature(pr, sig) {
+  const expectedStored = pr.gatewaySignature;
+  const expectedComputed = signGatewayPayload(pr.requestId, pr.amount, pr.gatewayOrderId || '');
+  if (!sig || (sig !== expectedStored && sig !== expectedComputed)) {
+    throw new AppError('Invalid or tampered payment link signature', 401, 'INVALID_PAYMENT_SIGNATURE');
+  }
+}
+
+async function getPublicPaymentRequest(requestId, sig) {
+  await expireStaleRequests();
+  const pr = await PaymentRequest.findOne({ requestId })
+    .populate('client', 'clientName contactPerson email mobile')
+    .lean();
+  if (!pr) throw new AppError('Payment request not found', 404, 'NOT_FOUND');
+  await verifyPublicSignature(pr, sig);
+
+  const settings = await Setting.findOne({ key: 'global' }).lean();
+  const cp = settings?.companyProfile || {};
+  const bank = cp.bankDetails || {};
+  const rzpCreds = razorpayService.resolveRazorpayCredentials(settings);
+  const baseHandle = settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK;
+  const separator = baseHandle.includes('?') ? '&' : '?';
+
+  return {
+    requestId: pr.requestId,
+    clientName: pr.client?.clientName || pr.clientName,
+    contactPerson: pr.client?.contactPerson || '',
+    description: pr.description,
+    baseAmount: pr.baseAmount,
+    discountAmount: pr.discountAmount,
+    gstPercent: pr.gstPercent,
+    gstAmount: pr.gstAmount,
+    amount: pr.amount,
+    status: pr.status,
+    paidAt: pr.paidAt,
+    expiresAt: pr.expiresAt,
+    amountLocked: true,
+    razorpayApiEnabled: rzpCreds.enabled,
+    razorpayKeyId: rzpCreds.enabled ? rzpCreds.keyId : '',
+    razorpayMeFallbackUrl: `${baseHandle}${separator}amount=${pr.amount}`,
+    companyProfile: {
+      companyName: cp.companyName || 'FundingBridge Business Solutions Private Limited',
+      address: cp.address || '',
+      phone: cp.phone || '',
+      email: cp.email || '',
+    },
+    bankDetails: {
+      accountName: bank.accountName || 'FUNDINGBRIDGE BUSINESS SOLUTIONS PRIVATE LIMITED',
+      bankName: bank.bankName || 'IDFC FIRST',
+      accountNumber: bank.accountNumber || '88881110051',
+      ifsc: bank.ifsc || 'IDFB0021424',
+      branch: bank.branch || 'GHAZIABAD - INDIRAPURAM 2 BRANCH',
+      upiId: bank.upiId || 'fundingbridge@idfcbank',
+    },
+  };
+}
+
+async function createPublicRazorpayOrder(requestId, sig) {
+  const pr = await PaymentRequest.findOne({ requestId });
+  if (!pr) throw new AppError('Payment request not found', 404, 'NOT_FOUND');
+  await verifyPublicSignature(pr, sig);
+  if (pr.status === 'Paid') throw new AppError('This payment request is already paid', 400, 'ALREADY_PAID');
+  if (['Cancelled', 'Expired'].includes(pr.status)) {
+    throw new AppError(`This payment request is ${pr.status.toLowerCase()}`, 400, 'LINK_INACTIVE');
+  }
+
+  const [settings, clientDoc] = await Promise.all([
+    Setting.findOne({ key: 'global' }).lean(),
+    Client.findById(pr.client).select('clientName contactPerson email mobile').lean(),
+  ]);
+  const rzpCreds = razorpayService.resolveRazorpayCredentials(settings);
+  if (!rzpCreds.enabled) {
+    throw new AppError('Online Razorpay Checkout requires Razorpay API keys in Settings', 400, 'RAZORPAY_NOT_CONFIGURED');
+  }
+
+  const order = await razorpayService.createRazorpayOrder(
+    {
+      amount: pr.amount,
+      receipt: pr.requestId,
+      notes: { requestId: pr.requestId, clientName: pr.clientName },
+    },
+    rzpCreds
+  );
+  pr.gatewayOrderId = order.id;
+  pr.gatewaySignature = signGatewayPayload(pr.requestId, pr.amount, order.id);
+  await pr.save();
+
+  return {
+    keyId: rzpCreds.keyId,
+    orderId: order.id,
+    amount: order.amount,
+    currency: order.currency || 'INR',
+    prefill: {
+      name: clientDoc?.contactPerson || pr.clientName,
+      email: clientDoc?.email || '',
+      contact: clientDoc?.mobile || '',
+    },
+    sig: pr.gatewaySignature,
+  };
+}
+
+async function verifyPublicRazorpayPayment({ requestId, sig, razorpay_order_id, razorpay_payment_id, razorpay_signature }) {
+  const pr = await PaymentRequest.findOne({ requestId });
+  if (!pr) throw new AppError('Payment request not found', 404, 'NOT_FOUND');
+  await verifyPublicSignature(pr, sig);
+  if (pr.status === 'Paid') return pr;
+
+  const settings = await Setting.findOne({ key: 'global' }).lean();
+  const rzpCreds = razorpayService.resolveRazorpayCredentials(settings);
+  const valid = razorpayService.verifyRazorpayPaymentSignature(
+    { orderId: razorpay_order_id, paymentId: razorpay_payment_id, signature: razorpay_signature },
+    rzpCreds.keySecret
+  );
+  if (!valid) {
+    throw new AppError('Razorpay payment verification failed', 401, 'INVALID_RAZORPAY_SIGNATURE');
+  }
+
+  return settlePaymentRequest({
+    requestId: pr.requestId,
+    gatewayPaymentId: razorpay_payment_id,
+    signature: signGatewayPayload(pr.requestId, pr.amount, pr.gatewayOrderId),
+    notes: 'Verified via Razorpay Checkout signature',
+  });
+}
+
+async function handleRazorpayWebhook(headers, body) {
+  // Support Razorpay official webhook events (payment_link.paid / payment.captured) when x-razorpay-signature is present
+  const rzpSig = headers['x-razorpay-signature'];
+  if (rzpSig) {
+    const settings = await Setting.findOne({ key: 'global' }).lean();
+    const creds = razorpayService.resolveRazorpayCredentials(settings);
+    if (!razorpayService.verifyRazorpayWebhookSignature(body, rzpSig, creds.webhookSecret || creds.keySecret)) {
+      throw new AppError('Invalid Razorpay webhook signature', 401, 'INVALID_WEBHOOK_SIGNATURE');
+    }
+    const plEntity = body?.payload?.payment_link?.entity;
+    const payEntity = body?.payload?.payment?.entity;
+    const referenceId = plEntity?.reference_id || payEntity?.notes?.requestId;
+    const plId = plEntity?.id;
+    const prDoc = referenceId
+      ? await PaymentRequest.findOne({ requestId: referenceId })
+      : plId
+        ? await PaymentRequest.findOne({ gatewayPaymentLinkId: plId })
+        : null;
+    if (!prDoc) throw new AppError('Matching payment request not found', 404, 'NOT_FOUND');
+
+    return settlePaymentRequest({
+      requestId: prDoc.requestId,
+      gatewayPaymentId: payEntity?.id || plId || 'RZP-WEBHOOK',
+      signature: signGatewayPayload(prDoc.requestId, prDoc.amount, prDoc.gatewayOrderId),
+      notes: `Settled automatically via Razorpay webhook (${body.event})`,
+    });
+  }
+
+  const { requestId, gatewayPaymentId, signature } = body || {};
+  return settlePaymentRequest({ requestId, gatewayPaymentId, signature });
+}
+
 module.exports = {
   createPaymentRequest,
   generateGatewayLink,
   listPaymentRequests,
   cancelPaymentRequest,
   settlePaymentRequest,
+  getPublicPaymentRequest,
+  createPublicRazorpayOrder,
+  verifyPublicRazorpayPayment,
+  handleRazorpayWebhook,
 };

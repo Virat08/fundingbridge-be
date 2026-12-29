@@ -334,10 +334,22 @@ test('PAY-NEW-01 & EMP-OPT-01: Sales Executive can add a new client inline for p
   assert.equal(prRes.body.data.amount, 23600);
   assert.deepEqual(prRes.body.data.schemes, ['CGTMSE', 'PMEGP']);
   assert.equal(prRes.body.data.gatewayProvider, 'razorpay');
-  assert.equal(prRes.body.data.paymentLink, 'https://razorpay.me/@fundingbridgebusinesssolution');
-  assert.ok(prRes.body.data.greetingMessage.includes('https://razorpay.me/@fundingbridgebusinesssolution'));
-  assert.ok(prRes.body.data.greetingMessage.includes('Surya Prakash'));
-  assert.ok(prRes.body.data.greetingMessage.includes('23,600'));
+  const prData = prRes.body.data;
+  assert.ok(prData.paymentLink.includes(`/pay/${prData.requestId}?sig=`), 'Must issue signed locked-amount payment portal URL');
+  assert.ok(!prData.paymentLink.endsWith('/@fundingbridgebusinesssolution'), 'Must not expose open editable razorpay.me URL directly');
+  assert.ok(prData.greetingMessage.includes(prData.paymentLink));
+  assert.ok(prData.greetingMessage.includes('Surya Prakash'));
+  assert.ok(prData.greetingMessage.includes('23,600'));
+
+  // Public locked checkout portal rejects invalid signature and serves locked non-editable amount for valid signature
+  const badPub = await request(app).get(`/api/v1/public/payment-requests/${prData.requestId}?sig=tampered`);
+  assert.equal(badPub.status, 401);
+
+  const pubRes = await request(app).get(`/api/v1/public/payment-requests/${prData.requestId}?sig=${prData.gatewaySignature}`);
+  assert.equal(pubRes.status, 200);
+  assert.equal(pubRes.body.data.amount, 23600);
+  assert.equal(pubRes.body.data.amountLocked, true);
+  assert.ok(pubRes.body.data.razorpayMeFallbackUrl.includes('?amount=23600'));
 });
 
 test('APP-MULTI-01 & APP-DEL-01: Multiple services + Share% on Application, and ONLY Super Admin can delete applications', async () => {

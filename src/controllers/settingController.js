@@ -2,19 +2,31 @@ const asyncHandler = require('../utils/asyncHandler');
 const Setting = require('../models/Setting');
 const Role = require('../models/Role');
 const Permission = require('../models/Permission');
+const env = require('../config/env');
 const { AppError } = require('../middleware/errorHandler');
 const { ROLES, SUPER_ADMIN_ONLY_PERMISSIONS, SALES_EXEC_FORBIDDEN } = require('../config/roles');
 const { logAudit } = require('../middleware/audit');
 
 const DEFAULT_RAZORPAY_LINK = 'https://razorpay.me/@fundingbridgebusinesssolution';
 
-function withPaymentLinkDefault(settingsDoc) {
+function sanitizeSettingsResponse(settingsDoc) {
   if (!settingsDoc) return settingsDoc;
+  const ps = settingsDoc.paymentSettings || {};
+  const hasRazorpaySecret = Boolean(env.RAZORPAY_KEY_SECRET || ps.razorpayKeySecret);
+  const hasRazorpayWebhookSecret = Boolean(env.RAZORPAY_WEBHOOK_SECRET || ps.razorpayWebhookSecret);
+  const effectiveKeyId = env.RAZORPAY_KEY_ID || ps.razorpayKeyId || '';
+
   return {
     ...settingsDoc,
     paymentSettings: {
-      ...(settingsDoc.paymentSettings || {}),
-      razorpayPaymentLink: settingsDoc.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_LINK,
+      ...ps,
+      razorpayPaymentLink: ps.razorpayPaymentLink || DEFAULT_RAZORPAY_LINK,
+      razorpayKeyId: effectiveKeyId,
+      razorpayKeySecret: '',
+      razorpayWebhookSecret: '',
+      hasRazorpaySecret,
+      hasRazorpayWebhookSecret,
+      razorpayApiConfigured: Boolean(effectiveKeyId && hasRazorpaySecret),
     },
   };
 }
@@ -23,7 +35,7 @@ exports.getPublicConfig = asyncHandler(async (_req, res) => {
   const settings = await Setting.findOne({ key: 'global' })
     .select('companyProfile paymentSettings invoiceTemplate leadStatuses leadStatusConfigs leadAgeingThresholds')
     .lean();
-  res.json({ success: true, data: { settings: withPaymentLinkDefault(settings) } });
+  res.json({ success: true, data: { settings: sanitizeSettingsResponse(settings) } });
 });
 
 exports.getSettings = asyncHandler(async (_req, res) => {
@@ -32,22 +44,41 @@ exports.getSettings = asyncHandler(async (_req, res) => {
     Role.find().sort({ name: 1 }).lean(),
     Permission.find().sort({ module: 1, key: 1 }).lean(),
   ]);
-  res.json({ success: true, data: { settings: withPaymentLinkDefault(settings), roles, permissions } });
+  res.json({ success: true, data: { settings: sanitizeSettingsResponse(settings), roles, permissions } });
 });
 
 exports.updateSettings = asyncHandler(async (req, res) => {
+  const existing = await Setting.findOne({ key: 'global' }).lean();
+  const payload = { ...req.body };
+
+  if (payload.paymentSettings && typeof payload.paymentSettings === 'object') {
+    const prevPs = existing?.paymentSettings || {};
+    const nextPs = { ...payload.paymentSettings };
+    delete nextPs.hasRazorpaySecret;
+    delete nextPs.hasRazorpayWebhookSecret;
+    delete nextPs.razorpayApiConfigured;
+    // Preserve stored secrets if left blank or untouched in UI
+    if (!nextPs.razorpayKeySecret) {
+      nextPs.razorpayKeySecret = prevPs.razorpayKeySecret || '';
+    }
+    if (!nextPs.razorpayWebhookSecret) {
+      nextPs.razorpayWebhookSecret = prevPs.razorpayWebhookSecret || '';
+    }
+    payload.paymentSettings = nextPs;
+  }
+
   const updated = await Setting.findOneAndUpdate(
     { key: 'global' },
-    { $set: req.body },
+    { $set: payload },
     { new: true, upsert: true }
-  );
+  ).lean();
   await logAudit({
     req,
     action: 'UPDATE_SETTINGS',
     module: 'Settings',
     summary: 'Updated global CRM settings',
   });
-  res.json({ success: true, data: updated });
+  res.json({ success: true, data: sanitizeSettingsResponse(updated) });
 });
 
 exports.updateRolePermissions = asyncHandler(async (req, res) => {

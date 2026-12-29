@@ -30,6 +30,7 @@ const paymentRequestSchema = new mongoose.Schema(
     paymentLink: { type: String, default: '' },
     greetingMessage: { type: String, default: '' },
     gatewayProvider: { type: String, enum: ['razorpay', 'cashfree', 'fundingbridge_gateway'], default: 'razorpay' },
+    gatewayPaymentLinkId: { type: String, default: '', index: true },
     gatewayOrderId: { type: String, default: '', index: true },
     gatewaySignature: { type: String, default: '' },
     gatewayPaymentId: { type: String, default: '' },

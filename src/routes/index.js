@@ -46,8 +46,11 @@ router.post('/auth/logout', authenticate, authCtrl.logout);
 router.get('/auth/me', authenticate, authCtrl.me);
 router.post('/auth/change-password', authenticate, validate(schemas.changePasswordSchema), authCtrl.changePassword);
 
-// Payment Gateway Trusted Webhook (HMAC verified)
+// Payment Gateway Trusted Webhook & Locked Public Payment Portal (HMAC verified)
 router.post('/payment-requests/webhook', prCtrl.webhook);
+router.get('/public/payment-requests/:requestId', prCtrl.getPublicDetails);
+router.post('/public/payment-requests/:requestId/razorpay-order', prCtrl.createPublicRazorpayOrder);
+router.post('/public/payment-requests/:requestId/verify-razorpay', prCtrl.verifyPublicRazorpayPayment);
 
 // Protected routes below
 router.use(authenticate);
