@@ -349,7 +349,14 @@ test('PAY-NEW-01 & EMP-OPT-01: Sales Executive can add a new client inline for p
   assert.equal(pubRes.status, 200);
   assert.equal(pubRes.body.data.amount, 23600);
   assert.equal(pubRes.body.data.amountLocked, true);
-  assert.ok(pubRes.body.data.razorpayMeFallbackUrl.includes('?amount=23600'));
+  assert.ok(pubRes.body.data.razorpayMeFallbackUrl.includes('https://razorpay.me/@fundingbridgebusinesssolution?amount=23600'));
+
+  // Even if third-party .env RAZORPAY keys exist, default crm_locked_portal keeps Direct Razorpay API disabled
+  const { resolveRazorpayCredentials } = require('../src/services/razorpayService');
+  const defaultCreds = resolveRazorpayCredentials({
+    paymentSettings: { paymentGatewayMode: 'crm_locked_portal', razorpayKeyId: 'rzp_other', razorpayKeySecret: 'sec_other' },
+  });
+  assert.equal(defaultCreds.enabled, false, 'Must NOT invoke third-party Razorpay API unless razorpay_api mode is explicitly enabled');
 });
 
 test('APP-MULTI-01 & APP-DEL-01: Multiple services + Share% on Application, and ONLY Super Admin can delete applications', async () => {

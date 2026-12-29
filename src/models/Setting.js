@@ -98,6 +98,11 @@ const settingSchema = new mongoose.Schema(
       maxPaymentTermsAllowed: { type: Number, default: 6 },
       requireVerificationForManualPayments: { type: Boolean, default: true },
       currencySymbol: { type: String, default: 'INR' },
+      paymentGatewayMode: {
+        type: String,
+        enum: ['crm_locked_portal', 'razorpay_api'],
+        default: 'crm_locked_portal',
+      },
       razorpayPaymentLink: {
         type: String,
         default: 'https://razorpay.me/@fundingbridgebusinesssolution',

@@ -12,21 +12,23 @@ const DEFAULT_RAZORPAY_LINK = 'https://razorpay.me/@fundingbridgebusinesssolutio
 function sanitizeSettingsResponse(settingsDoc) {
   if (!settingsDoc) return settingsDoc;
   const ps = settingsDoc.paymentSettings || {};
-  const hasRazorpaySecret = Boolean(env.RAZORPAY_KEY_SECRET || ps.razorpayKeySecret);
-  const hasRazorpayWebhookSecret = Boolean(env.RAZORPAY_WEBHOOK_SECRET || ps.razorpayWebhookSecret);
-  const effectiveKeyId = env.RAZORPAY_KEY_ID || ps.razorpayKeyId || '';
+  const gatewayMode = ps.paymentGatewayMode || 'crm_locked_portal';
+  const hasRazorpaySecret = Boolean(ps.razorpayKeySecret || env.RAZORPAY_KEY_SECRET);
+  const hasRazorpayWebhookSecret = Boolean(ps.razorpayWebhookSecret || env.RAZORPAY_WEBHOOK_SECRET);
+  const effectiveKeyId = ps.razorpayKeyId || env.RAZORPAY_KEY_ID || '';
 
   return {
     ...settingsDoc,
     paymentSettings: {
       ...ps,
+      paymentGatewayMode: gatewayMode,
       razorpayPaymentLink: ps.razorpayPaymentLink || DEFAULT_RAZORPAY_LINK,
-      razorpayKeyId: effectiveKeyId,
+      razorpayKeyId: ps.razorpayKeyId || '',
       razorpayKeySecret: '',
       razorpayWebhookSecret: '',
       hasRazorpaySecret,
       hasRazorpayWebhookSecret,
-      razorpayApiConfigured: Boolean(effectiveKeyId && hasRazorpaySecret),
+      razorpayApiConfigured: gatewayMode === 'razorpay_api' && Boolean(effectiveKeyId && hasRazorpaySecret),
     },
   };
 }

@@ -4,14 +4,20 @@ const { AppError } = require('../middleware/errorHandler');
 
 function resolveRazorpayCredentials(settings = null) {
   const ps = settings?.paymentSettings || {};
-  const keyId = env.RAZORPAY_KEY_ID || ps.razorpayKeyId || '';
-  const keySecret = env.RAZORPAY_KEY_SECRET || ps.razorpayKeySecret || '';
-  const webhookSecret = env.RAZORPAY_WEBHOOK_SECRET || ps.razorpayWebhookSecret || '';
+  const mode = ps.paymentGatewayMode || 'crm_locked_portal';
+  // Prefer Settings credentials over .env so stale/third-party .env keys cannot hijack checkout;
+  // and ONLY activate Direct Razorpay API when Super Admin explicitly selects 'razorpay_api' mode.
+  const keyId = ps.razorpayKeyId || env.RAZORPAY_KEY_ID || '';
+  const keySecret = ps.razorpayKeySecret || env.RAZORPAY_KEY_SECRET || '';
+  const webhookSecret = ps.razorpayWebhookSecret || env.RAZORPAY_WEBHOOK_SECRET || '';
+  const hasCreds = Boolean(keyId && keySecret);
   return {
+    mode,
     keyId: String(keyId).trim(),
     keySecret: String(keySecret).trim(),
     webhookSecret: String(webhookSecret).trim(),
-    enabled: Boolean(keyId && keySecret),
+    hasCreds,
+    enabled: mode === 'razorpay_api' && hasCreds,
   };
 }
 
@@ -25,7 +31,7 @@ function authHeader(keyId, keySecret) {
  * Returns { id, short_url, order_id, status } where the client CANNOT alter the amount.
  */
 async function createRazorpayPaymentLink(
-  { amount, description, referenceId, customer = {}, callbackUrl = '', notes = {}, expireBy = null },
+  { amount, description, referenceId, customer = {}, callbackUrl = '', notes = {}, expireBy = null, companyName = 'FundingBridge Business Solutions Private Limited' },
   creds
 ) {
   if (!creds?.enabled) {
@@ -54,6 +60,11 @@ async function createRazorpayPaymentLink(
     },
     reminder_enable: true,
     notes,
+    options: {
+      checkout: {
+        name: companyName,
+      },
+    },
     ...(expireBy ? { expire_by: Math.floor(new Date(expireBy).getTime() / 1000) } : {}),
     ...(callbackUrl ? { callback_url: callbackUrl, callback_method: 'get' } : {}),
   };

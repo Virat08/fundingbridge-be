@@ -181,6 +181,7 @@ async function createPaymentRequest(data, user) {
           },
           callbackUrl: `${lockedPortalUrl}&paid=1`,
           notes: { requestId, clientId: client.clientId, clientName: client.clientName },
+          companyName,
           expireBy: data.expiresAt || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
         },
         rzpCreds
@@ -280,6 +281,7 @@ async function generateGatewayLink(id, user) {
           },
           callbackUrl: `${lockedPortalUrl}&paid=1`,
           notes: { requestId: pr.requestId, clientId: clientDoc?.clientId || '', clientName: pr.clientName },
+          companyName,
         },
         rzpCreds
       );
@@ -336,6 +338,7 @@ async function listPaymentRequests(queryParams, user) {
   const primaryClientUrl = getPrimaryClientUrl();
   const companyName = settings?.companyProfile?.companyName || 'FundingBridge Business Solutions Private Limited';
   const customTemplate = settings?.paymentSettings?.paymentGreetingTemplate || '';
+  const isApiMode = settings?.paymentSettings?.paymentGatewayMode === 'razorpay_api';
 
   return items.map((item) => {
     const sig = item.gatewaySignature || signGatewayPayload(item.requestId, item.amount, item.gatewayOrderId || '');
@@ -343,7 +346,12 @@ async function listPaymentRequests(queryParams, user) {
       item.paymentLink &&
       item.paymentLink.includes('razorpay.me/@') &&
       !item.paymentLink.includes('?amount=');
-    const hasLockedLink = item.paymentLink && !isBareStaticHandle && !item.paymentLink.includes('order=');
+    const isThirdPartyRzpLink = !isApiMode && item.paymentLink && item.paymentLink.includes('rzp.io/');
+    const hasLockedLink =
+      item.paymentLink &&
+      !isBareStaticHandle &&
+      !isThirdPartyRzpLink &&
+      !item.paymentLink.includes('order=');
     const resolvedLink =
       item.linkStatus !== 'Draft'
         ? hasLockedLink
@@ -351,7 +359,7 @@ async function listPaymentRequests(queryParams, user) {
           : `${primaryClientUrl}/pay/${item.requestId}?sig=${sig}`
         : '';
 
-    const needsGreetingRebuild = !item.greetingMessage || isBareStaticHandle;
+    const needsGreetingRebuild = !item.greetingMessage || isBareStaticHandle || isThirdPartyRzpLink;
     const resolvedGreeting =
       item.linkStatus !== 'Draft'
         ? (!needsGreetingRebuild && item.greetingMessage) ||
