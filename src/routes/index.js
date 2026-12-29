@@ -113,6 +113,7 @@ router.post('/clients', authorize(PERMISSIONS.CLIENTS_CREATE), clientCtrl.create
 router.post('/clients/convert/:leadId', authorize(PERMISSIONS.CLIENTS_CONVERT), clientCtrl.convertFromLead);
 router.get('/clients/:id', authorize(PERMISSIONS.CLIENTS_READ), clientCtrl.getProfile);
 router.patch('/clients/:id', authorize(PERMISSIONS.CLIENTS_UPDATE), clientCtrl.update);
+router.delete('/clients/:id', requireRole(ROLES.SUPER_ADMIN), clientCtrl.remove);
 router.post('/clients/:id/communications', authorize(PERMISSIONS.CLIENTS_UPDATE), clientCtrl.addCommunication);
 
 // Services & Pricing
@@ -136,6 +137,7 @@ router.delete('/applications/:id', requireRole(ROLES.SUPER_ADMIN), appCtrl.remov
 router.get('/verification-queue', authorize(PERMISSIONS.VERIFICATION_SUBMIT), vqCtrl.list);
 router.post('/verification-queue', authorize(PERMISSIONS.VERIFICATION_SUBMIT), documentUpload.single('file'), vqCtrl.submit);
 router.patch('/verification-queue/:id/review', authorize(PERMISSIONS.VERIFICATION_APPROVE), vqCtrl.review);
+router.delete('/verification-queue/:id', requireRole(ROLES.SUPER_ADMIN), vqCtrl.remove);
 
 // Payment Requests (Gateway link generation & Admin reconciliation)
 router.get('/payment-requests', authorize(PERMISSIONS.PAYMENT_REQUESTS_READ), prCtrl.list);
@@ -143,6 +145,7 @@ router.post('/payment-requests', authorize(PERMISSIONS.PAYMENT_REQUESTS_CREATE),
 router.post('/payment-requests/:id/generate-link', authorize(PERMISSIONS.PAYMENT_REQUESTS_CREATE), prCtrl.generateLink);
 router.patch('/payment-requests/:id/cancel', authorize(PERMISSIONS.PAYMENT_REQUESTS_CREATE), prCtrl.cancel);
 router.post('/payment-requests/:id/reconcile', authorize(PERMISSIONS.PAYMENT_REQUESTS_RECONCILE), prCtrl.reconcile);
+router.delete('/payment-requests/:id', requireRole(ROLES.SUPER_ADMIN), prCtrl.remove);
 
 // Documents (Encrypted Private Vault)
 router.get('/documents', authorize(PERMISSIONS.DOCUMENTS_READ), docCtrl.list);
@@ -159,11 +162,13 @@ router.post('/invoices', authorize(PERMISSIONS.INVOICES_MANAGE), validate(schema
 router.get('/invoices/:id/pdf', authorize(PERMISSIONS.INVOICES_READ), invCtrl.downloadPdf);
 router.post('/invoices/:id/convert-to-tax', authorize(PERMISSIONS.INVOICES_MANAGE), invCtrl.convertToTax);
 router.post('/invoices/:id/email', authorize(PERMISSIONS.INVOICES_READ), invCtrl.emailInvoice);
+router.delete('/invoices/:id', requireRole(ROLES.SUPER_ADMIN), invCtrl.remove);
 
 router.get('/payments', authorize(PERMISSIONS.PAYMENTS_READ), payCtrl.list);
 router.get('/payments/:id', authorize(PERMISSIONS.PAYMENTS_READ), payCtrl.getById);
 router.post('/payments', authorize(PERMISSIONS.PAYMENTS_CREATE), validate(schemas.recordPaymentSchema), payCtrl.create);
 router.patch('/payments/:id/verify', authorize(PERMISSIONS.PAYMENTS_VERIFY), payCtrl.verify);
+router.delete('/payments/:id', requireRole(ROLES.SUPER_ADMIN), payCtrl.remove);
 
 // Employees & Hierarchy
 router.get('/employees', empCtrl.list);

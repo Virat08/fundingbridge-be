@@ -71,3 +71,16 @@ exports.verifyPublicRazorpayPayment = asyncHandler(async (req, res) => {
   });
   res.json({ success: true, data: { requestId: pr.requestId, status: pr.status, paidAt: pr.paidAt } });
 });
+
+exports.remove = asyncHandler(async (req, res) => {
+  const pr = await paymentRequestService.deletePaymentRequest(req.params.id, req.user);
+  await logAudit({
+    req,
+    action: 'DELETE_PAYMENT_REQUEST',
+    module: 'PaymentRequests',
+    targetType: 'PaymentRequest',
+    targetId: req.params.id,
+    summary: `Super Admin deleted payment request ${pr.requestId} (${pr.clientName}, INR ${pr.amount})`,
+  });
+  res.json({ success: true, message: `Payment request ${pr.requestId} deleted` });
+});

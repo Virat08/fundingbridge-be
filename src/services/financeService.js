@@ -15,6 +15,8 @@ const { generateInvoicePdfBuffer } = require('../utils/pdfGenerator');
 const { calculateCommissionForPayment } = require('./commissionService');
 const { postScoreLedgerForVerifiedPayment } = require('./scoreLedgerService');
 const Application = require('../models/Application');
+const ScoreLedger = require('../models/ScoreLedger');
+const Commission = require('../models/Commission');
 const { createNotification, getTransporter } = require('./notificationService');
 const env = require('../config/env');
 const { ROLES } = require('../config/roles');
@@ -1077,6 +1079,68 @@ async function getPaymentById(id, user) {
   return payment;
 }
 
+async function deletePayment(id, user) {
+  if (user.role !== ROLES.SUPER_ADMIN) {
+    throw new AppError('Only Super Admin can delete payment records', 403, 'FORBIDDEN');
+  }
+  if (!mongoose.isValidObjectId(id)) throw new AppError('Invalid payment ID', 400, 'INVALID_ID');
+  const payment = await Payment.findById(id).lean();
+  if (!payment) throw new AppError('Payment not found', 404, 'NOT_FOUND');
+
+  await withOptionalTransaction(async (session) => {
+    await ScoreLedger.deleteMany({ payment: payment._id }).session(session);
+    await Commission.deleteMany({ payment: payment._id }).session(session);
+    await VerificationProof.updateMany({ payment: payment._id }, { $set: { payment: null } }).session(session);
+    await Payment.deleteOne({ _id: payment._id }).session(session);
+    if (payment.invoice) {
+      await recalculateInvoiceAndClient(payment.invoice, session);
+    } else if (payment.client) {
+      await syncClientFinancials(payment.client, session);
+    }
+  });
+
+  return payment;
+}
+
+async function deleteInvoice(id, user) {
+  if (user.role !== ROLES.SUPER_ADMIN) {
+    throw new AppError('Only Super Admin can delete invoices', 403, 'FORBIDDEN');
+  }
+  if (!mongoose.isValidObjectId(id)) throw new AppError('Invalid invoice ID', 400, 'INVALID_ID');
+  const invoice = await Invoice.findById(id).lean();
+  if (!invoice) throw new AppError('Invoice not found', 404, 'NOT_FOUND');
+
+  await withOptionalTransaction(async (session) => {
+    const linkedPayments = await Payment.find({ invoice: invoice._id }).select('_id').session(session).lean();
+    const payIds = linkedPayments.map((p) => p._id);
+    if (payIds.length > 0) {
+      await ScoreLedger.deleteMany({ payment: { $in: payIds } }).session(session);
+      await Commission.deleteMany({ $or: [{ payment: { $in: payIds } }, { invoice: invoice._id }] }).session(session);
+      await Payment.deleteMany({ _id: { $in: payIds } }).session(session);
+    } else {
+      await Commission.deleteMany({ invoice: invoice._id }).session(session);
+    }
+    await VerificationProof.updateMany({ invoice: invoice._id }, { $set: { invoice: null } }).session(session);
+    await PaymentRequest.updateMany({ invoice: invoice._id }, { $set: { invoice: null } }).session(session);
+
+    await Invoice.deleteOne({ _id: invoice._id }).session(session);
+
+    if (invoice.parentProformaInvoice) {
+      await Invoice.updateOne(
+        { _id: invoice.parentProformaInvoice },
+        { $set: { supersededByTaxInvoice: false, convertedToTaxInvoice: null } }
+      ).session(session);
+      const parentExists = await Invoice.findById(invoice.parentProformaInvoice).session(session).lean();
+      if (parentExists) {
+        await recalculateInvoiceAndClient(parentExists._id, session);
+      }
+    }
+    await syncClientFinancials(invoice.client, session);
+  });
+
+  return invoice;
+}
+
 module.exports = {
   createInvoice,
   convertProformaToTaxInvoice,
@@ -1087,6 +1151,8 @@ module.exports = {
   getInvoicePdf,
   listPayments,
   getPaymentById,
+  deletePayment,
+  deleteInvoice,
   recalculateInvoiceAndClient,
   syncClientFinancials,
   getSupersededProformaIds,

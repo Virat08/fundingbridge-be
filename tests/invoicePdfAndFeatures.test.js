@@ -604,3 +604,90 @@ test('CLIENT-EDIT-01: Employee & Admin can edit Client details & Total Agreed Fe
   assert.equal(profRes.body.data.invoices[0].status, 'Paid');
   assert.equal(profRes.body.data.applications[0].agreedAmount, 25000);
 });
+
+test('SA-DEL-ALL-01: ONLY Super Admin can delete Payment Requests, Verification Queue, Payments, Invoices, and Clients', async () => {
+  // Create temporary Client + Application + Proforma + Verification Proof + Payment Request
+  const cRes = await request(app)
+    .post('/api/v1/clients')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      clientName: 'Delete Test Co',
+      contactPerson: 'Shantanu Test',
+      mobile: '9833445566',
+      state: 'Uttar Pradesh',
+    });
+  assert.equal(cRes.status, 201);
+  const cId = cRes.body.data._id;
+
+  const appRes = await request(app)
+    .post('/api/v1/applications')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      clientId: cId,
+      services: [{ serviceId: serviceDoc?._id, serviceName: 'PMFME', quantity: 1, unitPrice: 10000, gstPercent: 0 }],
+      agreedAmount: 10000,
+      gstMode: 'none',
+      gstPercent: 0,
+      paymentTerms: [{ termLabel: 'Term 1', amount: 10000, serviceId: serviceDoc?._id }],
+    });
+  assert.equal(appRes.status, 201);
+  const appId = appRes.body.data._id;
+  const invId = appRes.body.data.proformaInvoice._id;
+
+  const prRes = await request(app)
+    .post('/api/v1/payment-requests')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({
+      clientId: cId,
+      description: 'PMFME Consultancy Fee',
+      baseAmount: 10000,
+      gstPercent: 0,
+    });
+  assert.equal(prRes.status, 201);
+  const prId = prRes.body.data._id;
+
+  // Cancel the Payment Request first (like Shantanu in screenshot), verify Exec CANNOT delete, Super Admin CAN delete
+  await request(app).patch(`/api/v1/payment-requests/${prId}/cancel`).set('Authorization', `Bearer ${execToken}`);
+  const execDelPr = await request(app).delete(`/api/v1/payment-requests/${prId}`).set('Authorization', `Bearer ${execToken}`);
+  assert.equal(execDelPr.status, 403);
+  const saDelPr = await request(app).delete(`/api/v1/payment-requests/${prId}`).set('Authorization', `Bearer ${superAdminToken}`);
+  assert.equal(saDelPr.status, 200);
+
+  // Submit & approve verification proof, verify Exec CANNOT delete proof/payment/invoice/client, Super Admin CAN delete cleanly
+  const vqRes = await request(app)
+    .post('/api/v1/verification-queue')
+    .set('Authorization', `Bearer ${execToken}`)
+    .send({ applicationId: appId, amount: 5000, withGst: false, gstPercent: 0, transactionReference: 'DEL-VQ-1' });
+  assert.equal(vqRes.status, 201);
+  const vqId = vqRes.body.data._id;
+
+  await request(app)
+    .patch(`/api/v1/verification-queue/${vqId}/review`)
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .send({ status: 'Approved' });
+
+  assert.equal((await request(app).delete(`/api/v1/verification-queue/${vqId}`).set('Authorization', `Bearer ${execToken}`)).status, 403);
+  assert.equal((await request(app).delete(`/api/v1/invoices/${invId}`).set('Authorization', `Bearer ${execToken}`)).status, 403);
+  assert.equal((await request(app).delete(`/api/v1/clients/${cId}`).set('Authorization', `Bearer ${execToken}`)).status, 403);
+
+  // Delete approved verification proof -> reverses credited amount on Invoice & Client back to 0 paid / 10000 due
+  assert.equal((await request(app).delete(`/api/v1/verification-queue/${vqId}`).set('Authorization', `Bearer ${superAdminToken}`)).status, 200);
+  const afterVqDel = await request(app).get(`/api/v1/clients/${cId}`).set('Authorization', `Bearer ${superAdminToken}`);
+  assert.equal(afterVqDel.body.data.client.totalAmountPaid, 0);
+  assert.equal(afterVqDel.body.data.client.outstandingAmount, 10000);
+
+  // Record a direct verified payment -> delete it via /payments/:id -> resyncs back to 0
+  const payRes = await request(app)
+    .post('/api/v1/payments')
+    .set('Authorization', `Bearer ${superAdminToken}`)
+    .send({ invoiceId: invId, amountReceived: 4000, withGst: false, gstPercent: 0, confirmVerification: true });
+  assert.equal(payRes.status, 201);
+  const payId = payRes.body.data._id;
+  assert.equal((await request(app).delete(`/api/v1/payments/${payId}`).set('Authorization', `Bearer ${execToken}`)).status, 403);
+  assert.equal((await request(app).delete(`/api/v1/payments/${payId}`).set('Authorization', `Bearer ${superAdminToken}`)).status, 200);
+
+  // Super Admin deletes Invoice, then deletes Client
+  assert.equal((await request(app).delete(`/api/v1/invoices/${invId}`).set('Authorization', `Bearer ${superAdminToken}`)).status, 200);
+  assert.equal((await request(app).delete(`/api/v1/clients/${cId}`).set('Authorization', `Bearer ${superAdminToken}`)).status, 200);
+  assert.equal((await request(app).get(`/api/v1/clients/${cId}`).set('Authorization', `Bearer ${superAdminToken}`)).status, 404);
+});

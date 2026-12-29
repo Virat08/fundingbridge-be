@@ -67,3 +67,16 @@ exports.addCommunication = asyncHandler(async (req, res) => {
   const history = await clientService.addClientCommunication(req.params.id, req.body, req.user);
   res.status(201).json({ success: true, data: history });
 });
+
+exports.remove = asyncHandler(async (req, res) => {
+  const client = await clientService.deleteClient(req.params.id, req.user);
+  await logAudit({
+    req,
+    action: 'DELETE_CLIENT',
+    module: 'Clients',
+    targetType: 'Client',
+    targetId: req.params.id,
+    summary: `Super Admin deleted client ${client.clientId} (${client.clientName})`,
+  });
+  res.json({ success: true, message: `Client ${client.clientId} deleted` });
+});

@@ -6,6 +6,8 @@ const Invoice = require('../models/Invoice');
 const Payment = require('../models/Payment');
 const Client = require('../models/Client');
 const Service = require('../models/Service');
+const ScoreLedger = require('../models/ScoreLedger');
+const Commission = require('../models/Commission');
 const { AppError } = require('../middleware/errorHandler');
 const { assertRecordAccess, getTeamUserIds } = require('../middleware/rbac');
 const { nextDailySequenceId, nextSequenceId } = require('../utils/idGenerator');
@@ -342,8 +344,46 @@ async function reviewVerificationProof(id, { status, adminRemarks = '' }, user) 
     .populate('reviewedBy', 'fullName employeeId');
 }
 
+async function deleteVerificationProof(id, user) {
+  if (user.role !== ROLES.SUPER_ADMIN) {
+    throw new AppError('Only Super Admin can delete verification queue records', 403, 'FORBIDDEN');
+  }
+  if (!mongoose.isValidObjectId(id)) throw new AppError('Invalid verification proof ID', 400, 'INVALID_ID');
+
+  const proof = await VerificationProof.findById(id).lean();
+  if (!proof) throw new AppError('Verification proof not found', 404, 'NOT_FOUND');
+
+  await withOptionalTransaction(async (session) => {
+    if (proof.payment) {
+      const payment = await Payment.findById(proof.payment).session(session).lean();
+      await ScoreLedger.deleteMany({ $or: [{ verificationProof: proof._id }, { payment: proof.payment }] }).session(session);
+      await Commission.deleteMany({ payment: proof.payment }).session(session);
+      await Payment.deleteOne({ _id: proof.payment }).session(session);
+      if (payment?.invoice) {
+        await recalculateInvoiceAndClient(payment.invoice, session);
+      }
+    } else {
+      await ScoreLedger.deleteMany({ verificationProof: proof._id }).session(session);
+    }
+
+    await VerificationProof.deleteOne({ _id: proof._id }).session(session);
+
+    if (proof.application) {
+      const remaining = await VerificationProof.find({ application: proof.application })
+        .sort({ createdAt: -1 })
+        .session(session)
+        .lean();
+      const nextStatus = remaining[0]?.status || 'Not Submitted';
+      await Application.updateOne({ _id: proof.application }, { $set: { verificationStatus: nextStatus } }).session(session);
+    }
+  });
+
+  return proof;
+}
+
 module.exports = {
   submitPaymentProof,
   listVerificationQueue,
   reviewVerificationProof,
+  deleteVerificationProof,
 };

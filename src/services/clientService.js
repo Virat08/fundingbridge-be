@@ -5,11 +5,17 @@ const Lead = require('../models/Lead');
 const LeadActivity = require('../models/LeadActivity');
 const Service = require('../models/Service');
 const Application = require('../models/Application');
+const ApplicationActivity = require('../models/ApplicationActivity');
 const Payment = require('../models/Payment');
 const Invoice = require('../models/Invoice');
 const Document = require('../models/Document');
+const VerificationProof = require('../models/VerificationProof');
+const PaymentRequest = require('../models/PaymentRequest');
+const ScoreLedger = require('../models/ScoreLedger');
+const Commission = require('../models/Commission');
 const { AppError } = require('../middleware/errorHandler');
 const { buildOwnershipScope, assertRecordAccess } = require('../middleware/rbac');
+const { withOptionalTransaction } = require('../config/db');
 const { nextSequenceId } = require('../utils/idGenerator');
 const { normalizeMobile } = require('./leadService');
 const { ROLES } = require('../config/roles');
@@ -622,6 +628,45 @@ async function addClientCommunication(id, { channel, summary }, user) {
   return client.communicationHistory;
 }
 
+async function deleteClient(id, user) {
+  if (user.role !== ROLES.SUPER_ADMIN) {
+    throw new AppError('Only Super Admin can delete client records', 403, 'FORBIDDEN');
+  }
+  if (!mongoose.isValidObjectId(id)) throw new AppError('Invalid client ID', 400, 'INVALID_ID');
+  const client = await Client.findById(id).lean();
+  if (!client) throw new AppError('Client not found', 404, 'NOT_FOUND');
+
+  await withOptionalTransaction(async (session) => {
+    const apps = await Application.find({ client: client._id }).select('_id').session(session).lean();
+    const appIds = apps.map((a) => a._id);
+    const pays = await Payment.find({ client: client._id }).select('_id').session(session).lean();
+    const payIds = pays.map((p) => p._id);
+
+    if (appIds.length > 0) {
+      await ApplicationActivity.deleteMany({ application: { $in: appIds } }).session(session);
+      await Application.deleteMany({ _id: { $in: appIds } }).session(session);
+    }
+    if (payIds.length > 0 || appIds.length > 0) {
+      await ScoreLedger.deleteMany({
+        $or: [
+          ...(payIds.length ? [{ payment: { $in: payIds } }] : []),
+          ...(appIds.length ? [{ application: { $in: appIds } }] : []),
+        ],
+      }).session(session);
+    }
+    await Commission.deleteMany({ client: client._id }).session(session);
+    await VerificationProof.deleteMany({ client: client._id }).session(session);
+    await PaymentRequest.deleteMany({ client: client._id }).session(session);
+    await Payment.deleteMany({ client: client._id }).session(session);
+    await Invoice.deleteMany({ client: client._id }).session(session);
+    await Document.updateMany({ client: client._id }, { $set: { isDeleted: true } }).session(session);
+    await Lead.updateMany({ convertedClient: client._id }, { $set: { convertedClient: null } }).session(session);
+    await Client.deleteOne({ _id: client._id }).session(session);
+  });
+
+  return client;
+}
+
 module.exports = {
   convertLeadToClient,
   checkDuplicateClient,
@@ -630,5 +675,6 @@ module.exports = {
   exportClientsExcel,
   getClientProfile,
   updateClient,
+  deleteClient,
   addClientCommunication,
 };

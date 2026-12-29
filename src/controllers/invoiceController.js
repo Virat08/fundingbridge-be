@@ -44,3 +44,16 @@ exports.emailInvoice = asyncHandler(async (req, res) => {
   const result = await financeService.emailInvoicePdf(req.params.id, req.body?.email, req.user);
   res.json({ success: true, data: result });
 });
+
+exports.remove = asyncHandler(async (req, res) => {
+  const invoice = await financeService.deleteInvoice(req.params.id, req.user);
+  await logAudit({
+    req,
+    action: 'DELETE_INVOICE',
+    module: 'Invoices',
+    targetType: 'Invoice',
+    targetId: req.params.id,
+    summary: `Super Admin deleted invoice ${invoice.invoiceNumber} (${invoice.clientName})`,
+  });
+  res.json({ success: true, message: `Invoice ${invoice.invoiceNumber} deleted` });
+});

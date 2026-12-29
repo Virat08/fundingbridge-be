@@ -37,3 +37,16 @@ exports.verify = asyncHandler(async (req, res) => {
   });
   res.json({ success: true, data: payment });
 });
+
+exports.remove = asyncHandler(async (req, res) => {
+  const payment = await financeService.deletePayment(req.params.id, req.user);
+  await logAudit({
+    req,
+    action: 'DELETE_PAYMENT',
+    module: 'Payments',
+    targetType: 'Payment',
+    targetId: req.params.id,
+    summary: `Super Admin deleted payment ${payment.paymentId} (INR ${payment.amountReceived})`,
+  });
+  res.json({ success: true, message: `Payment ${payment.paymentId} deleted` });
+});

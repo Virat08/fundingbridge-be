@@ -37,3 +37,16 @@ exports.review = asyncHandler(async (req, res) => {
   });
   res.json({ success: true, data: updated });
 });
+
+exports.remove = asyncHandler(async (req, res) => {
+  const proof = await verificationQueueService.deleteVerificationProof(req.params.id, req.user);
+  await logAudit({
+    req,
+    action: 'DELETE_VERIFICATION_PROOF',
+    module: 'VerificationQueue',
+    targetType: 'VerificationProof',
+    targetId: req.params.id,
+    summary: `Super Admin deleted payment proof ${proof.proofCode} (${proof.companyName}, INR ${proof.amount})`,
+  });
+  res.json({ success: true, message: `Verification proof ${proof.proofCode} deleted` });
+});

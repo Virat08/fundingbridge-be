@@ -701,11 +701,23 @@ async function handleRazorpayWebhook(headers, body) {
   return settlePaymentRequest({ requestId, gatewayPaymentId, signature });
 }
 
+async function deletePaymentRequest(id, user) {
+  if (user.role !== ROLES.SUPER_ADMIN) {
+    throw new AppError('Only Super Admin can delete payment requests', 403, 'FORBIDDEN');
+  }
+  if (!mongoose.isValidObjectId(id)) throw new AppError('Invalid payment request ID', 400, 'INVALID_ID');
+  const pr = await PaymentRequest.findById(id).lean();
+  if (!pr) throw new AppError('Payment request not found', 404, 'NOT_FOUND');
+  await PaymentRequest.deleteOne({ _id: pr._id });
+  return pr;
+}
+
 module.exports = {
   createPaymentRequest,
   generateGatewayLink,
   listPaymentRequests,
   cancelPaymentRequest,
+  deletePaymentRequest,
   settlePaymentRequest,
   getPublicPaymentRequest,
   createPublicRazorpayOrder,
