@@ -2,13 +2,27 @@ const asyncHandler = require('../utils/asyncHandler');
 const paymentRequestService = require('../services/paymentRequestService');
 const { logAudit } = require('../middleware/audit');
 
+function extractRequestOrigin(req) {
+  const origin = req.get('origin');
+  if (origin) return origin;
+  const referer = req.get('referer');
+  if (referer) {
+    try {
+      return new URL(referer).origin;
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 exports.list = asyncHandler(async (req, res) => {
-  const items = await paymentRequestService.listPaymentRequests(req.query, req.user);
+  const items = await paymentRequestService.listPaymentRequests(req.query, req.user, extractRequestOrigin(req));
   res.json({ success: true, data: items });
 });
 
 exports.create = asyncHandler(async (req, res) => {
-  const pr = await paymentRequestService.createPaymentRequest(req.body, req.user);
+  const pr = await paymentRequestService.createPaymentRequest(req.body, req.user, extractRequestOrigin(req));
   await logAudit({
     req,
     action: 'CREATE_PAYMENT_REQUEST',
@@ -21,7 +35,7 @@ exports.create = asyncHandler(async (req, res) => {
 });
 
 exports.generateLink = asyncHandler(async (req, res) => {
-  const pr = await paymentRequestService.generateGatewayLink(req.params.id, req.user);
+  const pr = await paymentRequestService.generateGatewayLink(req.params.id, req.user, extractRequestOrigin(req));
   res.json({ success: true, data: pr });
 });
 

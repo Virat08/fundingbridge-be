@@ -23,8 +23,31 @@ const razorpayService = require('./razorpayService');
 const { withOptionalTransaction } = require('../config/db');
 const { ROLES } = require('../config/roles');
 
-function getPrimaryClientUrl() {
-  return (env.CLIENT_URL || 'http://localhost:5173').split(',')[0].trim().replace(/\/+$/, '');
+const PLACEHOLDER_HOST_REGEX = /your-frontend-domain\.com|example\.com|your-domain\.com|localhost\.localdomain/i;
+const DEFAULT_PRODUCTION_PORTAL_URL = 'https://crm.fundingbridge.co.in';
+
+function sanitizeOrigin(rawUrl) {
+  const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!trimmed || PLACEHOLDER_HOST_REGEX.test(trimmed)) return '';
+  if (!/^https?:\/\//i.test(trimmed)) return '';
+  return trimmed;
+}
+
+function getPrimaryClientUrl(requestOrigin = '') {
+  const originCandidate = sanitizeOrigin(requestOrigin);
+  const envCandidates = String(env.CLIENT_URL || '')
+    .split(',')
+    .map(sanitizeOrigin)
+    .filter(Boolean);
+
+  const isProd = env.NODE_ENV === 'production' || process.env.NODE_ENV === 'production';
+  if (isProd) {
+    const nonLocalOrigin = originCandidate && !/\/\/localhost|\/\/127\.0\.0\.1/i.test(originCandidate) ? originCandidate : '';
+    const nonLocalEnv = envCandidates.find((u) => !/\/\/localhost|\/\/127\.0\.0\.1/i.test(u)) || '';
+    return nonLocalOrigin || nonLocalEnv || originCandidate || envCandidates[0] || DEFAULT_PRODUCTION_PORTAL_URL;
+  }
+
+  return originCandidate || envCandidates[0] || 'http://localhost:5173';
 }
 
 function round2(n) {
@@ -100,7 +123,7 @@ async function expireStaleRequests() {
   );
 }
 
-async function createPaymentRequest(data, user) {
+async function createPaymentRequest(data, user, requestOrigin = '') {
   let client = null;
   if (data.clientId && mongoose.isValidObjectId(data.clientId)) {
     client = await Client.findById(data.clientId);
@@ -159,7 +182,7 @@ async function createPaymentRequest(data, user) {
   const shouldGenerateLink = data.generateLink !== false;
   const orderId = shouldGenerateLink ? `ord_${crypto.randomBytes(6).toString('hex')}` : '';
   const sig = shouldGenerateLink ? signGatewayPayload(requestId, amount, orderId) : '';
-  const lockedPortalUrl = shouldGenerateLink ? `${getPrimaryClientUrl()}/pay/${requestId}?sig=${sig}` : '';
+  const lockedPortalUrl = shouldGenerateLink ? `${getPrimaryClientUrl(requestOrigin)}/pay/${requestId}?sig=${sig}` : '';
 
   let paymentLink = lockedPortalUrl;
   let gatewayPaymentLinkId = '';
@@ -247,7 +270,7 @@ async function createPaymentRequest(data, user) {
   return pr;
 }
 
-async function generateGatewayLink(id, user) {
+async function generateGatewayLink(id, user, requestOrigin = '') {
   const pr = await PaymentRequest.findById(id);
   if (!pr) throw new AppError('Payment request not found', 404, 'NOT_FOUND');
   await assertRecordAccess(user, pr.employee);
@@ -263,7 +286,7 @@ async function generateGatewayLink(id, user) {
 
   const orderId = `ord_${crypto.randomBytes(6).toString('hex')}`;
   const sig = signGatewayPayload(pr.requestId, pr.amount, orderId);
-  const lockedPortalUrl = `${getPrimaryClientUrl()}/pay/${pr.requestId}?sig=${sig}`;
+  const lockedPortalUrl = `${getPrimaryClientUrl(requestOrigin)}/pay/${pr.requestId}?sig=${sig}`;
   let resolvedLink = lockedPortalUrl;
 
   const rzpCreds = razorpayService.resolveRazorpayCredentials(settings);
@@ -315,7 +338,7 @@ async function generateGatewayLink(id, user) {
   return pr;
 }
 
-async function listPaymentRequests(queryParams, user) {
+async function listPaymentRequests(queryParams, user, requestOrigin = '') {
   await expireStaleRequests();
   const scope = await buildOwnershipScope(user, 'employee');
   const filter = { ...scope };
@@ -335,13 +358,17 @@ async function listPaymentRequests(queryParams, user) {
     Setting.findOne({ key: 'global' }).lean(),
   ]);
 
-  const primaryClientUrl = getPrimaryClientUrl();
+  const primaryClientUrl = getPrimaryClientUrl(requestOrigin);
   const companyName = settings?.companyProfile?.companyName || 'FundingBridge Business Solutions Private Limited';
   const customTemplate = settings?.paymentSettings?.paymentGreetingTemplate || '';
   const isApiMode = settings?.paymentSettings?.paymentGatewayMode === 'razorpay_api';
 
   return items.map((item) => {
     const sig = item.gatewaySignature || signGatewayPayload(item.requestId, item.amount, item.gatewayOrderId || '');
+    const isPlaceholderUrl =
+      Boolean(item.paymentLink) &&
+      (PLACEHOLDER_HOST_REGEX.test(item.paymentLink) ||
+        (env.NODE_ENV === 'production' && /\/\/localhost/i.test(item.paymentLink)));
     const isBareStaticHandle =
       item.paymentLink &&
       item.paymentLink.includes('razorpay.me/@') &&
@@ -349,6 +376,7 @@ async function listPaymentRequests(queryParams, user) {
     const isThirdPartyRzpLink = !isApiMode && item.paymentLink && item.paymentLink.includes('rzp.io/');
     const hasLockedLink =
       item.paymentLink &&
+      !isPlaceholderUrl &&
       !isBareStaticHandle &&
       !isThirdPartyRzpLink &&
       !item.paymentLink.includes('order=');
@@ -359,7 +387,7 @@ async function listPaymentRequests(queryParams, user) {
           : `${primaryClientUrl}/pay/${item.requestId}?sig=${sig}`
         : '';
 
-    const needsGreetingRebuild = !item.greetingMessage || isBareStaticHandle || isThirdPartyRzpLink;
+    const needsGreetingRebuild = !item.greetingMessage || isPlaceholderUrl || isBareStaticHandle || isThirdPartyRzpLink;
     const resolvedGreeting =
       item.linkStatus !== 'Draft'
         ? (!needsGreetingRebuild && item.greetingMessage) ||

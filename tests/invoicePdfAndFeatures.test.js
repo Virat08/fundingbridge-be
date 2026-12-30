@@ -698,3 +698,57 @@ test('SA-DEL-ALL-01: ONLY Super Admin can delete Payment Requests, Verification 
   assert.equal((await request(app).delete(`/api/v1/clients/${cId}`).set('Authorization', `Bearer ${superAdminToken}`)).status, 200);
   assert.equal((await request(app).get(`/api/v1/clients/${cId}`).set('Authorization', `Bearer ${superAdminToken}`)).status, 404);
 });
+
+test('PAYLINK-ORIGIN-01: Never emits your-frontend-domain.com even if CLIENT_URL is a placeholder, and rewrites legacy DB links', async () => {
+  const PaymentRequest = require('../src/models/PaymentRequest');
+  const envCfg = require('../src/config/env');
+  const origClientUrl = envCfg.CLIENT_URL;
+  envCfg.CLIENT_URL = 'https://your-frontend-domain.com';
+
+  try {
+    const createRes = await request(app)
+      .post('/api/v1/payment-requests')
+      .set('Authorization', `Bearer ${execToken}`)
+      .set('Origin', 'https://crm.fundingbridge.co.in')
+      .send({
+        newClient: { clientName: 'Origin Test Co', contactPerson: 'Ravi', mobile: '9811220099' },
+        description: 'MSME Udyam Consultancy',
+        baseAmount: 10000,
+        gstPercent: 18,
+      });
+    assert.equal(createRes.status, 201);
+    const pr = createRes.body.data;
+    assert.ok(pr.paymentLink.startsWith('https://crm.fundingbridge.co.in/pay/'));
+    assert.ok(!pr.paymentLink.includes('your-frontend-domain.com'));
+    assert.ok(pr.greetingMessage.includes('https://crm.fundingbridge.co.in/pay/'));
+
+    // Simulate legacy DB record saved previously with https://your-frontend-domain.com/pay/...
+    await PaymentRequest.findByIdAndUpdate(pr._id, {
+      paymentLink: `https://your-frontend-domain.com/pay/${pr.requestId}?sig=${pr.gatewaySignature}`,
+      greetingMessage: `Pay Now: https://your-frontend-domain.com/pay/${pr.requestId}?sig=${pr.gatewaySignature}`,
+    });
+
+    const listRes = await request(app)
+      .get('/api/v1/payment-requests')
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .set('Origin', 'https://crm.fundingbridge.co.in');
+    assert.equal(listRes.status, 200);
+    const fixed = listRes.body.data.find((r) => r._id === pr._id);
+    assert.ok(fixed);
+    assert.ok(fixed.paymentLink.startsWith('https://crm.fundingbridge.co.in/pay/'));
+    assert.ok(!fixed.paymentLink.includes('your-frontend-domain.com'));
+    assert.ok(!fixed.greetingMessage.includes('your-frontend-domain.com'));
+
+    // Public checkout returns razorpay.me/@fundingbridgebusinesssolution?amount=11800 integrated cleanly
+    const pubRes = await request(app).get(`/api/v1/public/payment-requests/${pr.requestId}?sig=${pr.gatewaySignature}`);
+    assert.equal(pubRes.status, 200);
+    assert.equal(pubRes.body.data.amount, 11800);
+    assert.equal(pubRes.body.data.amountLocked, true);
+    assert.equal(
+      pubRes.body.data.razorpayMeFallbackUrl,
+      'https://razorpay.me/@fundingbridgebusinesssolution?amount=11800'
+    );
+  } finally {
+    envCfg.CLIENT_URL = origClientUrl;
+  }
+});
