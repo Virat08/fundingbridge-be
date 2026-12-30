@@ -4,7 +4,7 @@ const { AppError } = require('../middleware/errorHandler');
 
 function resolveRazorpayCredentials(settings = null) {
   const ps = settings?.paymentSettings || {};
-  const mode = ps.paymentGatewayMode || 'crm_locked_portal';
+  const mode = ps.paymentGatewayMode || 'direct_razorpay_me';
   // Prefer Settings credentials over .env so stale/third-party .env keys cannot hijack checkout;
   // and ONLY activate Direct Razorpay API when Super Admin explicitly selects 'razorpay_api' mode.
   const keyId = ps.razorpayKeyId || env.RAZORPAY_KEY_ID || '';

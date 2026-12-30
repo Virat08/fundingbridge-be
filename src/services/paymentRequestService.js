@@ -54,6 +54,16 @@ function round2(n) {
   return Math.round(Number(n || 0) * 100) / 100;
 }
 
+function resolveRazorpayMeUrl(rawUrl = DEFAULT_RAZORPAY_PAYMENT_LINK) {
+  const trimmed = String(rawUrl || DEFAULT_RAZORPAY_PAYMENT_LINK).trim();
+  if (!trimmed) return DEFAULT_RAZORPAY_PAYMENT_LINK;
+  // Razorpay.me/@handle rejects query strings like ?amount=... with "Amount not valid".
+  if (trimmed.includes('razorpay.me/@')) {
+    return trimmed.split('?')[0];
+  }
+  return trimmed;
+}
+
 function signGatewayPayload(requestId, amount, orderId) {
   return crypto
     .createHmac('sha256', env.JWT_ACCESS_SECRET)
@@ -175,8 +185,9 @@ async function createPaymentRequest(data, user, requestOrigin = '') {
     Setting.findOne({ key: 'global' }).lean(),
     User.findById(client.assignedTo || user._id).select('fullName').lean(),
   ]);
-  const officialPaymentLink = settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK;
+  const officialPaymentLink = resolveRazorpayMeUrl(settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK);
   const companyName = settings?.companyProfile?.companyName || 'FundingBridge Business Solutions Private Limited';
+  const gatewayMode = settings?.paymentSettings?.paymentGatewayMode || 'direct_razorpay_me';
 
   const requestId = await nextDailySequenceId('payment_request', 'PR', 6);
   const shouldGenerateLink = data.generateLink !== false;
@@ -184,10 +195,18 @@ async function createPaymentRequest(data, user, requestOrigin = '') {
   const sig = shouldGenerateLink ? signGatewayPayload(requestId, amount, orderId) : '';
   const lockedPortalUrl = shouldGenerateLink ? `${getPrimaryClientUrl(requestOrigin)}/pay/${requestId}?sig=${sig}` : '';
 
-  let paymentLink = lockedPortalUrl;
+  let paymentLink = shouldGenerateLink
+    ? gatewayMode === 'crm_locked_portal'
+      ? lockedPortalUrl
+      : officialPaymentLink
+    : '';
   let gatewayPaymentLinkId = '';
   let gatewayOrderId = orderId;
-  let historyNote = shouldGenerateLink ? `Fixed-amount payment link generated (${orderId})` : 'Saved as Draft';
+  let historyNote = shouldGenerateLink
+    ? gatewayMode === 'crm_locked_portal'
+      ? `Locked CRM payment portal link generated (${orderId})`
+      : `Official Razorpay.me payment link attached (${officialPaymentLink})`
+    : 'Saved as Draft';
 
   const rzpCreds = razorpayService.resolveRazorpayCredentials(settings);
   if (shouldGenerateLink && rzpCreds.enabled && process.env.NODE_ENV !== 'test') {
@@ -214,8 +233,7 @@ async function createPaymentRequest(data, user, requestOrigin = '') {
       if (rzpRes.order_id) gatewayOrderId = rzpRes.order_id;
       historyNote = `Razorpay fixed-amount Payment Link generated (${rzpRes.id})`;
     } catch {
-      // Fallback cleanly to locked CRM checkout portal (/pay/:requestId)
-      paymentLink = lockedPortalUrl;
+      paymentLink = gatewayMode === 'crm_locked_portal' ? lockedPortalUrl : officialPaymentLink;
     }
   }
 
@@ -283,11 +301,13 @@ async function generateGatewayLink(id, user, requestOrigin = '') {
     User.findById(pr.employee).select('fullName').lean(),
   ]);
   const companyName = settings?.companyProfile?.companyName || 'FundingBridge Business Solutions Private Limited';
+  const officialPaymentLink = resolveRazorpayMeUrl(settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK);
+  const gatewayMode = settings?.paymentSettings?.paymentGatewayMode || 'direct_razorpay_me';
 
   const orderId = `ord_${crypto.randomBytes(6).toString('hex')}`;
   const sig = signGatewayPayload(pr.requestId, pr.amount, orderId);
   const lockedPortalUrl = `${getPrimaryClientUrl(requestOrigin)}/pay/${pr.requestId}?sig=${sig}`;
-  let resolvedLink = lockedPortalUrl;
+  let resolvedLink = gatewayMode === 'crm_locked_portal' ? lockedPortalUrl : officialPaymentLink;
 
   const rzpCreds = razorpayService.resolveRazorpayCredentials(settings);
   if (rzpCreds.enabled && process.env.NODE_ENV !== 'test') {
@@ -311,7 +331,7 @@ async function generateGatewayLink(id, user, requestOrigin = '') {
       resolvedLink = rzpRes.short_url;
       pr.gatewayPaymentLinkId = rzpRes.id || '';
     } catch {
-      resolvedLink = lockedPortalUrl;
+      resolvedLink = gatewayMode === 'crm_locked_portal' ? lockedPortalUrl : officialPaymentLink;
     }
   }
 
@@ -361,7 +381,9 @@ async function listPaymentRequests(queryParams, user, requestOrigin = '') {
   const primaryClientUrl = getPrimaryClientUrl(requestOrigin);
   const companyName = settings?.companyProfile?.companyName || 'FundingBridge Business Solutions Private Limited';
   const customTemplate = settings?.paymentSettings?.paymentGreetingTemplate || '';
-  const isApiMode = settings?.paymentSettings?.paymentGatewayMode === 'razorpay_api';
+  const officialPaymentLink = resolveRazorpayMeUrl(settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK);
+  const gatewayMode = settings?.paymentSettings?.paymentGatewayMode || 'direct_razorpay_me';
+  const isApiMode = gatewayMode === 'razorpay_api';
 
   return items.map((item) => {
     const sig = item.gatewaySignature || signGatewayPayload(item.requestId, item.amount, item.gatewayOrderId || '');
@@ -369,25 +391,39 @@ async function listPaymentRequests(queryParams, user, requestOrigin = '') {
       Boolean(item.paymentLink) &&
       (PLACEHOLDER_HOST_REGEX.test(item.paymentLink) ||
         (env.NODE_ENV === 'production' && /\/\/localhost/i.test(item.paymentLink)));
-    const isBareStaticHandle =
-      item.paymentLink &&
-      item.paymentLink.includes('razorpay.me/@') &&
-      !item.paymentLink.includes('?amount=');
-    const isThirdPartyRzpLink = !isApiMode && item.paymentLink && item.paymentLink.includes('rzp.io/');
-    const hasLockedLink =
-      item.paymentLink &&
-      !isPlaceholderUrl &&
-      !isBareStaticHandle &&
-      !isThirdPartyRzpLink &&
-      !item.paymentLink.includes('order=');
-    const resolvedLink =
-      item.linkStatus !== 'Draft'
-        ? hasLockedLink
-          ? item.paymentLink
-          : `${primaryClientUrl}/pay/${item.requestId}?sig=${sig}`
-        : '';
+    const hasRazorpayAmountQuery = Boolean(item.paymentLink && item.paymentLink.includes('razorpay.me/@') && item.paymentLink.includes('?'));
+    const isThirdPartyRzpLink = !isApiMode && Boolean(item.paymentLink && item.paymentLink.includes('rzp.io/'));
+    const isPortalUrl = Boolean(item.paymentLink && item.paymentLink.includes('/pay/'));
+    const isLegacyOrder = Boolean(item.paymentLink && item.paymentLink.includes('order='));
 
-    const needsGreetingRebuild = !item.greetingMessage || isPlaceholderUrl || isBareStaticHandle || isThirdPartyRzpLink;
+    let resolvedLink = '';
+    if (item.linkStatus !== 'Draft') {
+      if (isApiMode) {
+        resolvedLink =
+          item.paymentLink && !isPlaceholderUrl && !hasRazorpayAmountQuery && !isLegacyOrder
+            ? item.paymentLink
+            : officialPaymentLink;
+      } else if (gatewayMode === 'crm_locked_portal') {
+        const hasValidPortal =
+          item.paymentLink &&
+          isPortalUrl &&
+          !isPlaceholderUrl &&
+          !isThirdPartyRzpLink &&
+          !isLegacyOrder;
+        resolvedLink = hasValidPortal ? item.paymentLink : `${primaryClientUrl}/pay/${item.requestId}?sig=${sig}`;
+      } else {
+        // Default: direct_razorpay_me — always use clean official https://razorpay.me/@fundingbridgebusinesssolution
+        resolvedLink = officialPaymentLink;
+      }
+    }
+
+    const linkChanged = resolvedLink && item.paymentLink !== resolvedLink;
+    const needsGreetingRebuild =
+      !item.greetingMessage ||
+      isPlaceholderUrl ||
+      hasRazorpayAmountQuery ||
+      isThirdPartyRzpLink ||
+      linkChanged;
     const resolvedGreeting =
       item.linkStatus !== 'Draft'
         ? (!needsGreetingRebuild && item.greetingMessage) ||
@@ -600,8 +636,10 @@ async function getPublicPaymentRequest(requestId, sig) {
   const cp = settings?.companyProfile || {};
   const bank = cp.bankDetails || {};
   const rzpCreds = razorpayService.resolveRazorpayCredentials(settings);
-  const baseHandle = settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK;
-  const separator = baseHandle.includes('?') ? '&' : '?';
+  const baseHandle = resolveRazorpayMeUrl(settings?.paymentSettings?.razorpayPaymentLink || DEFAULT_RAZORPAY_PAYMENT_LINK);
+  const razorpayMeFallbackUrl = baseHandle.includes('pages.razorpay.com/')
+    ? `${baseHandle}${baseHandle.includes('?') ? '&' : '?'}amount=${pr.amount}`
+    : baseHandle;
 
   return {
     requestId: pr.requestId,
@@ -619,7 +657,7 @@ async function getPublicPaymentRequest(requestId, sig) {
     amountLocked: true,
     razorpayApiEnabled: rzpCreds.enabled,
     razorpayKeyId: rzpCreds.enabled ? rzpCreds.keyId : '',
-    razorpayMeFallbackUrl: `${baseHandle}${separator}amount=${pr.amount}`,
+    razorpayMeFallbackUrl,
     companyProfile: {
       companyName: cp.companyName || 'FundingBridge Business Solutions Private Limited',
       address: cp.address || '',

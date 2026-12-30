@@ -335,13 +335,13 @@ test('PAY-NEW-01 & EMP-OPT-01: Sales Executive can add a new client inline for p
   assert.deepEqual(prRes.body.data.schemes, ['CGTMSE', 'PMEGP']);
   assert.equal(prRes.body.data.gatewayProvider, 'razorpay');
   const prData = prRes.body.data;
-  assert.ok(prData.paymentLink.includes(`/pay/${prData.requestId}?sig=`), 'Must issue signed locked-amount payment portal URL');
-  assert.ok(!prData.paymentLink.endsWith('/@fundingbridgebusinesssolution'), 'Must not expose open editable razorpay.me URL directly');
-  assert.ok(prData.greetingMessage.includes(prData.paymentLink));
+  assert.equal(prData.paymentLink, 'https://razorpay.me/@fundingbridgebusinesssolution');
+  assert.ok(!prData.paymentLink.includes('?amount='), 'Must NEVER append ?amount= to razorpay.me/@handle');
+  assert.ok(prData.greetingMessage.includes('https://razorpay.me/@fundingbridgebusinesssolution'));
   assert.ok(prData.greetingMessage.includes('Surya Prakash'));
   assert.ok(prData.greetingMessage.includes('23,600'));
 
-  // Public locked checkout portal rejects invalid signature and serves locked non-editable amount for valid signature
+  // Public portal rejects tampered signature and serves clean razorpayMeFallbackUrl without ?amount=
   const badPub = await request(app).get(`/api/v1/public/payment-requests/${prData.requestId}?sig=tampered`);
   assert.equal(badPub.status, 401);
 
@@ -349,12 +349,12 @@ test('PAY-NEW-01 & EMP-OPT-01: Sales Executive can add a new client inline for p
   assert.equal(pubRes.status, 200);
   assert.equal(pubRes.body.data.amount, 23600);
   assert.equal(pubRes.body.data.amountLocked, true);
-  assert.ok(pubRes.body.data.razorpayMeFallbackUrl.includes('https://razorpay.me/@fundingbridgebusinesssolution?amount=23600'));
+  assert.equal(pubRes.body.data.razorpayMeFallbackUrl, 'https://razorpay.me/@fundingbridgebusinesssolution');
 
-  // Even if third-party .env RAZORPAY keys exist, default crm_locked_portal keeps Direct Razorpay API disabled
+  // Even if third-party .env RAZORPAY keys exist, default direct_razorpay_me keeps Direct Razorpay API disabled
   const { resolveRazorpayCredentials } = require('../src/services/razorpayService');
   const defaultCreds = resolveRazorpayCredentials({
-    paymentSettings: { paymentGatewayMode: 'crm_locked_portal', razorpayKeyId: 'rzp_other', razorpayKeySecret: 'sec_other' },
+    paymentSettings: { paymentGatewayMode: 'direct_razorpay_me', razorpayKeyId: 'rzp_other', razorpayKeySecret: 'sec_other' },
   });
   assert.equal(defaultCreds.enabled, false, 'Must NOT invoke third-party Razorpay API unless razorpay_api mode is explicitly enabled');
 });
@@ -699,14 +699,16 @@ test('SA-DEL-ALL-01: ONLY Super Admin can delete Payment Requests, Verification 
   assert.equal((await request(app).get(`/api/v1/clients/${cId}`).set('Authorization', `Bearer ${superAdminToken}`)).status, 404);
 });
 
-test('PAYLINK-ORIGIN-01: Never emits your-frontend-domain.com even if CLIENT_URL is a placeholder, and rewrites legacy DB links', async () => {
+test('PAYLINK-ORIGIN-01: Default mode uses clean razorpay.me/@fundingbridgebusinesssolution; crm_locked_portal never emits your-frontend-domain.com', async () => {
   const PaymentRequest = require('../src/models/PaymentRequest');
+  const Setting = require('../src/models/Setting');
   const envCfg = require('../src/config/env');
   const origClientUrl = envCfg.CLIENT_URL;
   envCfg.CLIENT_URL = 'https://your-frontend-domain.com';
 
   try {
-    const createRes = await request(app)
+    // 1. Default direct_razorpay_me issues clean https://razorpay.me/@fundingbridgebusinesssolution and rewrites legacy DB records
+    const directRes = await request(app)
       .post('/api/v1/payment-requests')
       .set('Authorization', `Bearer ${execToken}`)
       .set('Origin', 'https://crm.fundingbridge.co.in')
@@ -716,39 +718,42 @@ test('PAYLINK-ORIGIN-01: Never emits your-frontend-domain.com even if CLIENT_URL
         baseAmount: 10000,
         gstPercent: 18,
       });
-    assert.equal(createRes.status, 201);
-    const pr = createRes.body.data;
-    assert.ok(pr.paymentLink.startsWith('https://crm.fundingbridge.co.in/pay/'));
-    assert.ok(!pr.paymentLink.includes('your-frontend-domain.com'));
-    assert.ok(pr.greetingMessage.includes('https://crm.fundingbridge.co.in/pay/'));
+    assert.equal(directRes.status, 201);
+    const pr = directRes.body.data;
+    assert.equal(pr.paymentLink, 'https://razorpay.me/@fundingbridgebusinesssolution');
+    assert.ok(pr.greetingMessage.includes('https://razorpay.me/@fundingbridgebusinesssolution'));
 
-    // Simulate legacy DB record saved previously with https://your-frontend-domain.com/pay/...
+    // Simulate legacy DB record saved previously with your-frontend-domain.com or rzp.io or ?amount=
     await PaymentRequest.findByIdAndUpdate(pr._id, {
       paymentLink: `https://your-frontend-domain.com/pay/${pr.requestId}?sig=${pr.gatewaySignature}`,
       greetingMessage: `Pay Now: https://your-frontend-domain.com/pay/${pr.requestId}?sig=${pr.gatewaySignature}`,
     });
 
-    const listRes = await request(app)
+    const listDirect = await request(app)
       .get('/api/v1/payment-requests')
       .set('Authorization', `Bearer ${superAdminToken}`)
       .set('Origin', 'https://crm.fundingbridge.co.in');
-    assert.equal(listRes.status, 200);
-    const fixed = listRes.body.data.find((r) => r._id === pr._id);
-    assert.ok(fixed);
-    assert.ok(fixed.paymentLink.startsWith('https://crm.fundingbridge.co.in/pay/'));
-    assert.ok(!fixed.paymentLink.includes('your-frontend-domain.com'));
-    assert.ok(!fixed.greetingMessage.includes('your-frontend-domain.com'));
+    assert.equal(listDirect.status, 200);
+    const fixedDirect = listDirect.body.data.find((r) => r._id === pr._id);
+    assert.equal(fixedDirect.paymentLink, 'https://razorpay.me/@fundingbridgebusinesssolution');
+    assert.ok(!fixedDirect.greetingMessage.includes('your-frontend-domain.com'));
 
-    // Public checkout returns razorpay.me/@fundingbridgebusinesssolution?amount=11800 integrated cleanly
+    // 2. When switched to crm_locked_portal, uses live origin (never your-frontend-domain.com) and clean razorpayMeFallbackUrl
+    await Setting.findOneAndUpdate({ key: 'global' }, { $set: { 'paymentSettings.paymentGatewayMode': 'crm_locked_portal' } });
+    const listPortal = await request(app)
+      .get('/api/v1/payment-requests')
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .set('Origin', 'https://crm.fundingbridge.co.in');
+    const fixedPortal = listPortal.body.data.find((r) => r._id === pr._id);
+    assert.ok(fixedPortal.paymentLink.startsWith('https://crm.fundingbridge.co.in/pay/'));
+    assert.ok(!fixedPortal.paymentLink.includes('your-frontend-domain.com'));
+
     const pubRes = await request(app).get(`/api/v1/public/payment-requests/${pr.requestId}?sig=${pr.gatewaySignature}`);
     assert.equal(pubRes.status, 200);
     assert.equal(pubRes.body.data.amount, 11800);
-    assert.equal(pubRes.body.data.amountLocked, true);
-    assert.equal(
-      pubRes.body.data.razorpayMeFallbackUrl,
-      'https://razorpay.me/@fundingbridgebusinesssolution?amount=11800'
-    );
+    assert.equal(pubRes.body.data.razorpayMeFallbackUrl, 'https://razorpay.me/@fundingbridgebusinesssolution');
   } finally {
+    await Setting.findOneAndUpdate({ key: 'global' }, { $set: { 'paymentSettings.paymentGatewayMode': 'direct_razorpay_me' } });
     envCfg.CLIENT_URL = origClientUrl;
   }
 });

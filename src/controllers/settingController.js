@@ -12,7 +12,7 @@ const DEFAULT_RAZORPAY_LINK = 'https://razorpay.me/@fundingbridgebusinesssolutio
 function sanitizeSettingsResponse(settingsDoc) {
   if (!settingsDoc) return settingsDoc;
   const ps = settingsDoc.paymentSettings || {};
-  const gatewayMode = ps.paymentGatewayMode || 'crm_locked_portal';
+  const gatewayMode = ps.paymentGatewayMode || 'direct_razorpay_me';
   const hasRazorpaySecret = Boolean(ps.razorpayKeySecret || env.RAZORPAY_KEY_SECRET);
   const hasRazorpayWebhookSecret = Boolean(ps.razorpayWebhookSecret || env.RAZORPAY_WEBHOOK_SECRET);
   const effectiveKeyId = ps.razorpayKeyId || env.RAZORPAY_KEY_ID || '';

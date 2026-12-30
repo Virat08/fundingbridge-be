@@ -100,8 +100,8 @@ const settingSchema = new mongoose.Schema(
       currencySymbol: { type: String, default: 'INR' },
       paymentGatewayMode: {
         type: String,
-        enum: ['crm_locked_portal', 'razorpay_api'],
-        default: 'crm_locked_portal',
+        enum: ['direct_razorpay_me', 'crm_locked_portal', 'razorpay_api'],
+        default: 'direct_razorpay_me',
       },
       razorpayPaymentLink: {
         type: String,
